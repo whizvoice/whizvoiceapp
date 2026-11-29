@@ -26,6 +26,10 @@ import kotlin.coroutines.coroutineContext
 class ToolDeadline(
     deadlineAtMs: Long,
     private val now: () -> Long = System::currentTimeMillis,
+    /** The budget this deadline was cut from, for logging. */
+    val budgetMs: Long = deadlineAtMs - now() + RESERVE_MS,
+    /** Where [budgetMs] came from: "server", "per-tool default" or "generic default". */
+    val budgetSource: String = "server",
 ) : AbstractCoroutineContextElement(ToolDeadline) {
 
     @Volatile
@@ -87,9 +91,13 @@ class ToolDeadline(
 
         fun fromRequest(toolRequest: JSONObject, now: () -> Long = System::currentTimeMillis): ToolDeadline {
             val tool = toolRequest.optString("tool", "")
-            val fallback = DEFAULT_BUDGETS_MS[tool] ?: DEFAULT_BUDGET_MS
-            val budgetMs = toolRequest.optLong("budget_ms", fallback)
-            return ToolDeadline(now() + budgetMs - RESERVE_MS, now)
+            val perTool = DEFAULT_BUDGETS_MS[tool]
+            val (budgetMs, source) = when {
+                toolRequest.has("budget_ms") -> toolRequest.getLong("budget_ms") to "server"
+                perTool != null -> perTool to "per-tool default"
+                else -> DEFAULT_BUDGET_MS to "generic default"
+            }
+            return ToolDeadline(now() + budgetMs - RESERVE_MS, now, budgetMs, source)
         }
     }
 }

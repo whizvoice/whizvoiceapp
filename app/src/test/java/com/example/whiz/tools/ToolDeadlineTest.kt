@@ -33,6 +33,24 @@ class ToolDeadlineTest {
     }
 
     @Test
+    fun `reports the budget it actually used and where it came from`() {
+        // The executor logs this; it must not print the generic default while the deadline
+        // was really cut from the per-tool fallback (CI logs 2026-11-28 read "budget 30000ms"
+        // beside "11997ms remaining").
+        val fromServer = ToolDeadline.fromRequest(JSONObject("""{"tool": "agent_press_back", "budget_ms": 40000}"""), now)
+        assertEquals(40_000L, fromServer.budgetMs)
+        assertEquals("server", fromServer.budgetSource)
+
+        val fallback = ToolDeadline.fromRequest(JSONObject("""{"tool": "agent_press_back"}"""), now)
+        assertEquals(8_000L, fallback.budgetMs)
+        assertEquals("per-tool default", fallback.budgetSource)
+
+        val generic = ToolDeadline.fromRequest(JSONObject("""{"tool": "agent_not_a_real_tool"}"""), now)
+        assertEquals(ToolDeadline.DEFAULT_BUDGET_MS, generic.budgetMs)
+        assertEquals("generic default", generic.budgetSource)
+    }
+
+    @Test
     fun `unknown tool with no budget falls back to the generic default`() {
         val d = ToolDeadline.fromRequest(JSONObject("""{"tool": "agent_not_a_real_tool"}"""), now)
         assertEquals(ToolDeadline.DEFAULT_BUDGET_MS - ToolDeadline.RESERVE_MS, d.remainingMs())

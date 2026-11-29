@@ -91,6 +91,22 @@ class ScreenAgentTools @Inject constructor(
             foregroundPackage?.toString() == GOOGLE_MAPS_PACKAGE
 
         /**
+         * Google Messages' first-run "Welcome! Continue as <name>" Google-account sheet: Whiz
+         * may answer it only when the device offers exactly one account. With several, which
+         * one Messages should use is the user's decision, and the tool fails instead.
+         */
+        internal fun mayContinueAsSoleAccount(accountEmails: List<String>): Boolean =
+            accountEmails.map { it.trim().lowercase() }.distinct().size == 1
+
+        private const val MESSAGES_PACKAGE = "com.google.android.apps.messaging"
+        private const val MESSAGES_EXPRESS_SIGN_IN_LAYOUT_ID = "$MESSAGES_PACKAGE:id/express_sign_in_layout"
+        private const val MESSAGES_SELECTED_ACCOUNT_ID = "$MESSAGES_PACKAGE:id/selected_account"
+        private const val MESSAGES_ACCOUNT_EMAIL_ID = "$MESSAGES_PACKAGE:id/og_secondary_account_information"
+        private const val MESSAGES_CONTINUE_AS_BUTTON_ID = "$MESSAGES_PACKAGE:id/continue_as_button"
+        private const val MESSAGES_ACCOUNT_CHOICE_ERROR =
+            "Messages is asking which Google account to use. Please open Messages, choose an account, and try again."
+
+        /**
          * Single source of truth mapping a normalized (lowercased, trimmed) app name to a
          * package name. Shared by launchApp, resolvePackageName and closeOtherApp so the
          * mappings can't drift apart.
@@ -2502,6 +2518,18 @@ class ScreenAgentTools @Inject constructor(
             val maxBackAttempts = 6
 
             for (backAttempt in 1..maxBackAttempts) {
+                // Messages' first-run Google-account sheet sits over everything until answered.
+                when (continueMessagesExpressSignIn(accessibilityService)) {
+                    MessagesSignInSheet.CONTINUED -> continue
+                    MessagesSignInSheet.REFUSED -> return SMSResult(
+                        success = false,
+                        action = "select_chat",
+                        contactName = contactName,
+                        error = MESSAGES_ACCOUNT_CHOICE_ERROR
+                    )
+                    MessagesSignInSheet.NOT_SHOWN -> {}
+                }
+
                 val rootNode = accessibilityService.getCurrentRootNode()
                 if (rootNode != null) {
                     // Check if we're on the conversation list by looking for common indicators
@@ -2718,10 +2746,7 @@ class ScreenAgentTools @Inject constructor(
                         waitForScreen(
                             accessibilityService,
                             "Messages search results for '$contactName'",
-                            success = { root ->
-                                elementPresent("com.google.android.apps.messaging:id/zero_state_search_results")(root) ||
-                                    elementPresent("com.google.android.apps.messaging:id/zero_state_search_chat_results")(root)
-                            },
+                            success = smsSearchResultsPresent(),
                         )
 
                         // After search, click on the first search result
@@ -3605,6 +3630,99 @@ class ScreenAgentTools @Inject constructor(
         return null
     }
 
+    /**
+     * Messages search results container, under either id Google Messages has used:
+     * `zero_state_search_chat_results` (modern) or `zero_state_search_results`. Every results
+     * wait must accept both; waiting on one alone burned 8 s of budget on a build using the
+     * other (CI 2026-11-28).
+     */
+    private fun smsSearchResultsPresent(): (AccessibilityNodeInfo) -> Boolean = { root ->
+        elementPresent("com.google.android.apps.messaging:id/zero_state_search_chat_results")(root) ||
+            elementPresent("com.google.android.apps.messaging:id/zero_state_search_results")(root)
+    }
+
+    /** What became of Google Messages' first-run Google-account sheet, if it was up. */
+    private enum class MessagesSignInSheet { NOT_SHOWN, CONTINUED, REFUSED }
+
+    private fun isMessagesExpressSignInShowing(rootNode: AccessibilityNodeInfo): Boolean {
+        val nodes = rootNode.findAccessibilityNodeInfosByViewId(MESSAGES_EXPRESS_SIGN_IN_LAYOUT_ID)
+        val showing = nodes.isNotEmpty()
+        nodes.forEach { it.recycle() }
+        return showing
+    }
+
+    /** Account e-mails visible on the sheet (one row collapsed, every account once expanded). */
+    private fun messagesSignInAccountEmails(rootNode: AccessibilityNodeInfo): List<String> {
+        val nodes = rootNode.findAccessibilityNodeInfosByViewId(MESSAGES_ACCOUNT_EMAIL_ID)
+        val emails = nodes.mapNotNull { it.text?.toString()?.trim() }.filter { it.contains("@") }
+        nodes.forEach { it.recycle() }
+        return emails
+    }
+
+    /**
+     * Google Messages shows a "Welcome! Continue as <name>" Google-account sheet
+     * (BugleExpressSignInActivity) the first time it runs, and again from the search screen until
+     * it has been answered; it covers whatever Whiz was navigating to (seen 2026-11-28 on a fresh
+     * device). The sheet shows only the selected account until its list is expanded, so this
+     * expands it and counts: exactly one account on the device means Continue is the only sensible
+     * answer and Whiz taps it; more than one is the user's choice and the tool fails instead.
+     * Messages builds without the sheet never reach past the first check.
+     */
+    private suspend fun continueMessagesExpressSignIn(accessibilityService: WhizAccessibilityService): MessagesSignInSheet {
+        var sawSheet = false
+        try {
+            val root = accessibilityService.getRootNodeForPackage(MESSAGES_PACKAGE) ?: return MessagesSignInSheet.NOT_SHOWN
+            if (!isMessagesExpressSignInShowing(root)) {
+                root.recycle()
+                return MessagesSignInSheet.NOT_SHOWN
+            }
+            sawSheet = true
+            val collapsedEmails = messagesSignInAccountEmails(root)
+            Log.i(TAG, "Messages is showing its Google-account sheet (selected: ${collapsedEmails.firstOrNull()})")
+
+            // Expand the account list so every account on the device is on screen.
+            val selected = root.findAccessibilityNodeInfosByViewId(MESSAGES_SELECTED_ACCOUNT_ID)
+            val expanded = selected.firstOrNull()?.let { accessibilityService.clickNode(it) } ?: false
+            selected.forEach { it.recycle() }
+            root.recycle()
+            if (expanded) {
+                waitForScreen(accessibilityService, "Messages account list to expand", ceilingMs = 1500, packageName = MESSAGES_PACKAGE, success = treeSettled())
+            } else {
+                Log.w(TAG, "Could not expand the Messages account list; counting the visible account only")
+            }
+
+            val expandedRoot = accessibilityService.getRootNodeForPackage(MESSAGES_PACKAGE)
+            val emails = collapsedEmails + (expandedRoot?.let { messagesSignInAccountEmails(it) } ?: emptyList())
+            if (!mayContinueAsSoleAccount(emails)) {
+                val distinct = emails.map { it.lowercase() }.distinct().size
+                Log.w(TAG, "Messages account sheet offers $distinct account(s); leaving the choice to the user")
+                if (expandedRoot != null) {
+                    dumpUIHierarchy(expandedRoot, "messages_sign_in_account_choice", "Messages account sheet offers $distinct account(s)", expectedFailure = true)
+                    expandedRoot.recycle()
+                }
+                return MessagesSignInSheet.REFUSED
+            }
+
+            var buttons = expandedRoot?.findAccessibilityNodeInfosByViewId(MESSAGES_CONTINUE_AS_BUTTON_ID) ?: emptyList()
+            if (buttons.isEmpty() && expandedRoot != null) {
+                buttons = expandedRoot.findAccessibilityNodeInfosByText("Continue as")
+            }
+            val clicked = buttons.firstOrNull()?.let { accessibilityService.clickNode(it) } ?: false
+            buttons.forEach { it.recycle() }
+            expandedRoot?.recycle()
+            if (!clicked) {
+                Log.w(TAG, "Could not tap Continue on the Messages account sheet")
+                return MessagesSignInSheet.REFUSED
+            }
+            Log.i(TAG, "Tapped Continue on the Messages account sheet (sole account ${emails.first()})")
+            waitForScreen(accessibilityService, "Messages account sheet to close after Continue", packageName = MESSAGES_PACKAGE, success = elementGone(MESSAGES_EXPRESS_SIGN_IN_LAYOUT_ID))
+            return MessagesSignInSheet.CONTINUED
+        } catch (e: Exception) {
+            Log.w(TAG, "Error handling the Messages account sheet: ${e.message}")
+            return if (sawSheet) MessagesSignInSheet.REFUSED else MessagesSignInSheet.NOT_SHOWN
+        }
+    }
+
     private suspend fun performSMSSearch(rootNode: AccessibilityNodeInfo, searchQuery: String, accessibilityService: WhizAccessibilityService): Boolean {
         try {
             Log.i(TAG, "Attempting to open SMS search and search for: $searchQuery")
@@ -3621,7 +3739,18 @@ class ScreenAgentTools @Inject constructor(
 
                 if (clicked) {
                     Log.d(TAG, "Clicked search button, waiting for search field...")
-                    waitForScreen(accessibilityService, "Messages search field after tapping Search", success = elementPresent(SMS_SEARCH_BOX_ID))
+                    // Either the search screen, or Messages' first-run Google-account sheet in its place.
+                    waitForScreen(
+                        accessibilityService,
+                        "Messages search field after tapping Search",
+                        success = { root -> elementPresent(SMS_SEARCH_BOX_ID)(root) || isMessagesExpressSignInShowing(root) },
+                    )
+                    when (continueMessagesExpressSignIn(accessibilityService)) {
+                        MessagesSignInSheet.REFUSED -> return false
+                        MessagesSignInSheet.CONTINUED ->
+                            waitForScreen(accessibilityService, "Messages search field after answering the account sheet", success = elementPresent(SMS_SEARCH_BOX_ID))
+                        MessagesSignInSheet.NOT_SHOWN -> {}
+                    }
 
                     // Now find the search input field and enter text
                     val searchRootNode = accessibilityService.getCurrentRootNode()
@@ -3723,7 +3852,7 @@ class ScreenAgentTools @Inject constructor(
                             accessibilityService,
                             "Messages search results for '$searchQuery'",
                             packageName = "com.google.android.apps.messaging",
-                            success = elementPresent("com.google.android.apps.messaging:id/zero_state_search_chat_results"),
+                            success = smsSearchResultsPresent(),
                         )
                         if (resultsAppeared) {
                             Log.i(TAG, "✅ Search results appeared")
@@ -3742,7 +3871,7 @@ class ScreenAgentTools @Inject constructor(
                                     accessibilityService,
                                     "Messages search results for '$searchQuery' after KEYCODE_ENTER",
                                     packageName = "com.google.android.apps.messaging",
-                                    success = elementPresent("com.google.android.apps.messaging:id/zero_state_search_chat_results"),
+                                    success = smsSearchResultsPresent(),
                                 )
 
                                 if (resultsAppearedAfterKeycode) {
@@ -3806,7 +3935,7 @@ class ScreenAgentTools @Inject constructor(
                             accessibilityService,
                             "Messages search results for '$searchQuery'",
                             packageName = "com.google.android.apps.messaging",
-                            success = elementPresent("com.google.android.apps.messaging:id/zero_state_search_chat_results"),
+                            success = smsSearchResultsPresent(),
                         )
 
                         if (resultsAppeared) {
@@ -5265,6 +5394,11 @@ class ScreenAgentTools @Inject constructor(
                 if (dismissStartThisTripDialog(accessibilityService)) {
                     Log.d(TAG, "Confirmed 'Start this trip?' dialog; waiting for navigation")
                 }
+                // A device's first navigation ever puts a "Welcome to Google Maps Navigation"
+                // terms dialog over the running navigation; the state reads UNKNOWN until it goes.
+                if (dismissNavigationWelcomeDialog(accessibilityService)) {
+                    Log.d(TAG, "Dismissed the navigation welcome dialog; waiting for navigation")
+                }
                 false
             }
             if (confirmed) {
@@ -6472,6 +6606,59 @@ class ScreenAgentTools @Inject constructor(
             }
         } catch (e: Exception) {
             Log.w(TAG, "Error dismissing 'Start this trip?' dialog: ${e.message}")
+        }
+        return false
+    }
+
+    /**
+     * The first navigation ever on a device shows a "Welcome to Google Maps Navigation" terms
+     * dialog over the already-running navigation; the screen reads UNKNOWN until "Got it" is
+     * tapped (seen 2026-11-28 on a fresh device). Matches the dialog by its title id, else by its
+     * title text, and taps the positive button by id (android:id/button1), else by its label.
+     */
+    private fun dismissNavigationWelcomeDialog(accessibilityService: WhizAccessibilityService): Boolean {
+        try {
+            val rootNode = accessibilityService.getCurrentRootNode() ?: return false
+
+            val titleById = rootNode.findAccessibilityNodeInfosByViewId("com.google.android.apps.maps:id/navigation_welcome_title_text")
+            var hasWelcomeDialog = titleById.isNotEmpty()
+            titleById.forEach { it.recycle() }
+            if (!hasWelcomeDialog) {
+                val titleByText = rootNode.findAccessibilityNodeInfosByText("Welcome to Google Maps Navigation")
+                hasWelcomeDialog = titleByText.isNotEmpty()
+                titleByText.forEach { it.recycle() }
+            }
+
+            if (!hasWelcomeDialog) {
+                rootNode.recycle()
+                return false
+            }
+
+            Log.d(TAG, "Found 'Welcome to Google Maps Navigation' dialog, clicking 'Got it'")
+
+            var buttons = rootNode.findAccessibilityNodeInfosByViewId("android:id/button1")
+            if (buttons.isEmpty()) {
+                buttons = rootNode.findAccessibilityNodeInfosByText("Got it")
+            }
+            try {
+                for (button in buttons) {
+                    val target = if (button.isClickable) button else findClickableParent(button)
+                    if (target != null) {
+                        val clicked = target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        if (target !== button) target.recycle()
+                        if (clicked) {
+                            Log.d(TAG, "Dismissed the navigation welcome dialog by clicking 'Got it'")
+                            return true
+                        }
+                    }
+                }
+                Log.w(TAG, "Could not click 'Got it' in the navigation welcome dialog")
+            } finally {
+                buttons.forEach { it.recycle() }
+                rootNode.recycle()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error dismissing the navigation welcome dialog: ${e.message}")
         }
         return false
     }

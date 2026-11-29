@@ -430,7 +430,7 @@ class ToolExecutor @Inject constructor(
 
                 val toolName = toolRequest.getString("tool")
                 val requestId = toolRequest.getString("request_id")
-                Log.i(TAG, "⏱ $toolName budget ${toolRequest.optLong("budget_ms", ToolDeadline.DEFAULT_BUDGET_MS)}ms " +
+                Log.i(TAG, "⏱ $toolName budget ${deadline.budgetMs}ms from ${deadline.budgetSource} " +
                     "(deadline reserve ${ToolDeadline.RESERVE_MS}ms, ${deadline.remainingMs()}ms remaining)")
                 val params = if (toolRequest.has("params")) {
                     toolRequest.getJSONObject("params")
