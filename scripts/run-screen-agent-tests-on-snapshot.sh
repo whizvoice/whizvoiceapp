@@ -84,12 +84,36 @@ adb shell svc power stayon true
 adb shell settings put system screen_off_timeout 2147483647
 adb push test_credentials.json /data/local/tmp/test_credentials.json
 
+# Play Store auto-updates target apps while the tests drive them: run 46207431660 (2026-11-29)
+# had Messages in the install queue and a 32s dex2oat of it finishing at the moment Messages
+# vanished from the foreground, which surfaced Whiz, tore down the bubble and cancelled the tool.
+# The snapshot is restored fresh every run, so nothing needs undoing.
+echo "==> Disabling Play Store so it cannot update apps mid-test..."
+adb shell pm disable-user --user 0 com.android.vending || echo "    WARNING: could not disable Play Store"
+
 # Give the emulator a GPS fix (San Francisco, Mission). Without one, Maps routes from the saved
 # Home address and shows "Preview" instead of "Start", which the directions tool treats as failure.
+# A console geo fix is one sample, not a stream: two minutes later Maps treated it as stale and fell
+# back to the runner's network location (Texas results, run 46207431660), so it is re-sent before
+# every test class and checked in dumpsys.
+GPS_LON=-122.4194
+GPS_LAT=37.7749
+set_gps_fix() {
+    adb emu geo fix $GPS_LON $GPS_LAT || echo "    WARNING: geo fix failed"
+    sleep 1
+    adb emu geo fix $GPS_LON $GPS_LAT || true
+    local loc
+    # dumpsys prints e.g. "last location=Location[gps 37.7749,-122.4194 hAcc=..." per provider
+    loc=$(adb shell dumpsys location 2>/dev/null | tr -d '\r' | grep -m1 -E "Location\[(gps|fused) 37\.77[0-9]*,-122\.41" || true)
+    if [ -n "$loc" ]; then
+        echo "    GPS fix confirmed: $(echo "$loc" | sed 's/^ *//' | cut -c1-160)"
+    else
+        echo "    WARNING: GPS fix not reflected in dumpsys location; providers report:"
+        adb shell dumpsys location 2>/dev/null | tr -d '\r' | grep -iE "last location|last known|gps|fused" | head -6 | sed 's/^/      /' || true
+    fi
+}
 adb shell settings put secure location_mode 3 || true
-adb emu geo fix -122.4194 37.7749 || echo "    WARNING: geo fix failed"
-sleep 2
-adb emu geo fix -122.4194 37.7749 || true
+set_gps_fix
 echo "==> Location providers: $(adb shell settings get secure location_providers_allowed | tr -d '\r')"
 
 echo "==> Installing debug app over the snapshot's copy..."
@@ -152,6 +176,8 @@ for cls in "${CLASSES[@]}"; do
     # force-stop can drop the accessibility enrollment; re-assert it before each class
     adb shell settings put secure enabled_accessibility_services $PKG/com.example.whiz.accessibility.WhizAccessibilityService || true
     adb shell settings put secure accessibility_enabled 1 || true
+    # Fresh GPS sample per class, so Maps never sees a minutes-old fix (see set_gps_fix above)
+    set_gps_fix
     sleep 2
     set +e
     ./gradlew connectedDebugAndroidTest --console=plain --stacktrace --continue \
