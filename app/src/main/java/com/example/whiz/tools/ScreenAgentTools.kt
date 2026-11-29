@@ -6611,56 +6611,86 @@ class ScreenAgentTools @Inject constructor(
     }
 
     /**
-     * The first navigation ever on a device shows a "Welcome to Google Maps Navigation" terms
-     * dialog over the already-running navigation; the screen reads UNKNOWN until "Got it" is
-     * tapped (seen 2026-11-28 on a fresh device). Matches the dialog by its title id, else by its
-     * title text, and taps the positive button by id (android:id/button1), else by its label.
+     * A first-run dialog Maps puts over an already-running navigation. The screen reads UNKNOWN
+     * until it is dismissed. Each is matched by its title (id, else text) and dismissed by its
+     * positive button (id, else label); nothing is clicked unless the title matched first.
      */
+    private data class MapsNavigationDialog(
+        val name: String,
+        val titleId: String,
+        val titleText: String,
+        val buttonId: String,
+        val buttonText: String,
+    )
+
+    /** Seen in order on a fresh device's first navigation (CI emulator, 2026-11-28/29). */
+    private val mapsNavigationFirstRunDialogs = listOf(
+        MapsNavigationDialog(
+            name = "Welcome to Google Maps Navigation",
+            titleId = "com.google.android.apps.maps:id/navigation_welcome_title_text",
+            titleText = "Welcome to Google Maps Navigation",
+            buttonId = "android:id/button1",
+            buttonText = "Got it",
+        ),
+        MapsNavigationDialog(
+            name = "How navigation data makes Maps better",
+            titleId = "com.google.android.apps.maps:id/dialog_title",
+            titleText = "How navigation data makes Maps better",
+            buttonId = "com.google.android.apps.maps:id/dialog_positive_button",
+            buttonText = "Dismiss",
+        ),
+    )
+
+    /** Dismisses whichever of [mapsNavigationFirstRunDialogs] is showing; false if none is. */
     private fun dismissNavigationWelcomeDialog(accessibilityService: WhizAccessibilityService): Boolean {
         try {
             val rootNode = accessibilityService.getCurrentRootNode() ?: return false
-
-            val titleById = rootNode.findAccessibilityNodeInfosByViewId("com.google.android.apps.maps:id/navigation_welcome_title_text")
-            var hasWelcomeDialog = titleById.isNotEmpty()
-            titleById.forEach { it.recycle() }
-            if (!hasWelcomeDialog) {
-                val titleByText = rootNode.findAccessibilityNodeInfosByText("Welcome to Google Maps Navigation")
-                hasWelcomeDialog = titleByText.isNotEmpty()
-                titleByText.forEach { it.recycle() }
-            }
-
-            if (!hasWelcomeDialog) {
-                rootNode.recycle()
-                return false
-            }
-
-            Log.d(TAG, "Found 'Welcome to Google Maps Navigation' dialog, clicking 'Got it'")
-
-            var buttons = rootNode.findAccessibilityNodeInfosByViewId("android:id/button1")
-            if (buttons.isEmpty()) {
-                buttons = rootNode.findAccessibilityNodeInfosByText("Got it")
-            }
             try {
-                for (button in buttons) {
-                    val target = if (button.isClickable) button else findClickableParent(button)
-                    if (target != null) {
-                        val clicked = target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                        if (target !== button) target.recycle()
-                        if (clicked) {
-                            Log.d(TAG, "Dismissed the navigation welcome dialog by clicking 'Got it'")
-                            return true
+                val dialog = mapsNavigationFirstRunDialogs.firstOrNull { isMapsDialogShowing(rootNode, it) }
+                    ?: return false
+                Log.d(TAG, "Found '${dialog.name}' dialog, clicking '${dialog.buttonText}'")
+
+                var buttons = rootNode.findAccessibilityNodeInfosByViewId(dialog.buttonId)
+                if (buttons.isEmpty()) {
+                    buttons = rootNode.findAccessibilityNodeInfosByText(dialog.buttonText)
+                }
+                try {
+                    for (button in buttons) {
+                        val target = if (button.isClickable) button else findClickableParent(button)
+                        if (target != null) {
+                            val clicked = target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                            if (target !== button) target.recycle()
+                            if (clicked) {
+                                Log.d(TAG, "Dismissed the '${dialog.name}' dialog by clicking '${dialog.buttonText}'")
+                                return true
+                            }
                         }
                     }
+                    Log.w(TAG, "Could not click '${dialog.buttonText}' in the '${dialog.name}' dialog")
+                } finally {
+                    buttons.forEach { it.recycle() }
                 }
-                Log.w(TAG, "Could not click 'Got it' in the navigation welcome dialog")
             } finally {
-                buttons.forEach { it.recycle() }
                 rootNode.recycle()
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Error dismissing the navigation welcome dialog: ${e.message}")
+            Log.w(TAG, "Error dismissing a Maps navigation first-run dialog: ${e.message}")
         }
         return false
+    }
+
+    /** The dialog's title is on screen, found by id with the expected text, else by text alone. */
+    private fun isMapsDialogShowing(rootNode: AccessibilityNodeInfo, dialog: MapsNavigationDialog): Boolean {
+        val byId = rootNode.findAccessibilityNodeInfosByViewId(dialog.titleId)
+        // dialog_title is a shared id ("Start this trip?" uses it too), so the text must match.
+        var showing = byId.any { it.text?.toString()?.trim() == dialog.titleText }
+        byId.forEach { it.recycle() }
+        if (!showing) {
+            val byText = rootNode.findAccessibilityNodeInfosByText(dialog.titleText)
+            showing = byText.isNotEmpty()
+            byText.forEach { it.recycle() }
+        }
+        return showing
     }
 
     private fun dismissExitNavigationDialog(rootNode: AccessibilityNodeInfo): Boolean {
