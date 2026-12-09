@@ -50,7 +50,7 @@ Service left over from a previous test class in the same process holds the previ
 component, so the tool runs but the new class never sees the result.
 
 ```
-# just the five screen agent tests
+# just the six screen agent tests
 ./run_tests_on_debug.sh --screen-agent
 
 # individually

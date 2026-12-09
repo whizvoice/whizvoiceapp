@@ -33,6 +33,14 @@ class ToolDeadlineTest {
     }
 
     @Test
+    fun `agent_scroll falls back to its own 25s budget`() {
+        // An until_text scroll can take up to 10 swipes, far longer than the other generic tools.
+        val d = ToolDeadline.fromRequest(JSONObject("""{"tool": "agent_scroll"}"""), now)
+        assertEquals(25_000L, d.budgetMs)
+        assertEquals("per-tool default", d.budgetSource)
+    }
+
+    @Test
     fun `reports the budget it actually used and where it came from`() {
         // The executor logs this; it must not print the generic default while the deadline
         // was really cut from the per-tool fallback (CI logs 2026-11-28 read "budget 30000ms"

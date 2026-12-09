@@ -31,6 +31,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -70,6 +71,15 @@ class ScreenAgentTools @Inject constructor(
     companion object {
         const val GOOGLE_MAPS_PACKAGE = "com.google.android.apps.maps"
         const val YT_MUSIC_PACKAGE = "com.google.android.apps.youtube.music"
+
+        /** agent_scroll: how often to re-read the screen while waiting for a swipe to settle. */
+        private const val SCROLL_SETTLE_POLL_MS = 100L
+        /** agent_scroll: longest wait for one swipe to settle. */
+        private const val SCROLL_SETTLE_MAX_MS = 1_500L
+        /** agent_scroll: time budget when called outside a tool request (no ToolDeadline). */
+        private const val SCROLL_FALLBACK_BUDGET_MS = 22_000L
+        /** agent_scroll: slack kept for building and sending the result when deciding on another swipe. */
+        private const val SCROLL_RESULT_MARGIN_MS = 500L
 
         /** Time for the YT Music player to animate closed after Skip ad / Close ad panel / Minimize. */
         private const val PLAYER_DISMISS_SETTLE_MS = 600L
@@ -398,6 +408,21 @@ class ScreenAgentTools @Inject constructor(
         val success: Boolean,
         val elementId: Int? = null,
         val matchedText: String? = null,
+        val error: String? = null
+    )
+
+    data class ScrollResult(
+        val success: Boolean,
+        /** Whether the last swipe changed the screen; false means the end was reached, null that no swipe was made. */
+        val moved: Boolean? = null,
+        /** How many swipes were performed. */
+        val scrolls: Int = 0,
+        /** Whether untilText showed up; null when untilText was not given. */
+        val found: Boolean? = null,
+        /** Text or content description of the node that matched untilText. */
+        val matchedText: String? = null,
+        val dump: String = "",
+        val nodeCount: Int = 0,
         val error: String? = null
     )
 
@@ -1569,6 +1594,236 @@ class ScreenAgentTools @Inject constructor(
             matchedText = sig.text,
             error = "ACTION_CLICK returned false"
         )
+    }
+
+    /**
+     * Scroll the current screen with a swipe gesture, in any app.
+     *
+     * [direction] is the way the view moves through the content ("down" reveals content further
+     * down, so the finger swipes up). With [elementId] the swipe stays inside that element's
+     * bounds (a nested list or carousel); otherwise it runs through the centre of the screen.
+     * Without [untilText] exactly one swipe is made. With it, swiping repeats until a visible
+     * node's text or content description contains it, the screen stops changing, or
+     * [ScrollGesture.MAX_SCROLLS] / the tool's time budget runs out.
+     *
+     * Element ids are matched by on-screen bounds, so every id from before the scroll is stale
+     * afterwards. The result therefore carries a fresh interactable dump, registered as the
+     * current snapshot, so its ids work with clickElement / insertText right away.
+     */
+    suspend fun scroll(direction: String, elementId: Int? = null, untilText: String? = null): ScrollResult {
+        Log.i(TAG, "scroll called, direction=$direction, elementId=$elementId, untilText=$untilText")
+        trackAction("scroll: $direction")
+        if (direction !in ScrollGesture.DIRECTIONS) {
+            return ScrollResult(success = false, error = "direction must be one of down, up, left, right")
+        }
+        val needle = untilText?.trim()?.takeIf { it.isNotEmpty() }
+        val accessibilityService = WhizAccessibilityService.getInstance()
+            ?: return ScrollResult(success = false, error = accessibilityUnavailableMessage())
+        val root = accessibilityService.getCurrentRootNode()
+            ?: return ScrollResult(success = false, error = "No active window root available")
+
+        // Resolved once, before the first swipe: the ids are stale after it.
+        val target: ScrollGesture.Area? = if (elementId != null) {
+            val sig = lastUiSnapshot[elementId] ?: return ScrollResult(
+                success = false,
+                error = "No element with id=$elementId in the last UI snapshot. Call agent_get_ui first."
+            )
+            val node = resolveSignature(root, sig) ?: return ScrollResult(
+                success = false,
+                error = "Element no longer present in the current UI. Call agent_get_ui again."
+            )
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            ScrollGesture.Area(bounds.left, bounds.top, bounds.right, bounds.bottom)
+        } else {
+            null
+        }
+
+        val displayMetrics = context.resources.displayMetrics
+        val screenWidth = displayMetrics.widthPixels
+        val screenHeight = displayMetrics.heightPixels
+        // With the keyboard up, a swipe through the lower screen would start on the keys: nothing
+        // would scroll and stray characters could be typed. Keep the swipe above it.
+        val usableHeight = accessibilityService.getImeWindowBounds()
+            ?.top?.takeIf { it in 1 until screenHeight }
+            ?: screenHeight
+        val swipe = ScrollGesture.swipeFor(direction, screenWidth, usableHeight, target)
+            ?: return ScrollResult(success = false, error = "direction must be one of down, up, left, right")
+
+        val deadline = currentToolDeadline()
+        val startedAt = System.currentTimeMillis()
+        fun remainingMs(): Long = deadline?.remainingMs()
+            ?: (SCROLL_FALLBACK_BUDGET_MS - (System.currentTimeMillis() - startedAt)).coerceAtLeast(0L)
+
+        // Reading the tree is one cross-process call per node, and a web page has thousands; the
+        // tool coroutine is on the main thread, so the reads go to a background dispatcher.
+        return withContext(Dispatchers.Default) {
+            scrollLoop(accessibilityService, direction, swipe, needle, screenWidth, screenHeight, ::remainingMs)
+        }
+    }
+
+    private suspend fun scrollLoop(
+        accessibilityService: WhizAccessibilityService,
+        direction: String,
+        swipe: ScrollGesture.Swipe,
+        needle: String?,
+        screenWidth: Int,
+        screenHeight: Int,
+        remainingMs: () -> Long
+    ): ScrollResult {
+        var scrolls = 0
+        var moved = true
+        var matched: String? = null
+        var gestureFailed = false
+        var blockedAtStart = false
+        var settled: String? = null  // the screen after the previous swipe, i.e. before the next one
+        var lastIterationMs = 0L
+        var lastReadMs = 0L
+        while (true) {
+            if (needle != null) {
+                matched = accessibilityService.getCurrentRootNode()
+                    ?.let { findVisibleText(it, needle, screenWidth, screenHeight) }
+            }
+            // Another round costs about what the last one did, plus the reads on the way out.
+            val neededMs = lastIterationMs + 3 * lastReadMs + SCROLL_RESULT_MARGIN_MS
+            if (!ScrollGesture.shouldContinue(needle, matched != null, moved, scrolls, remainingMs(), neededMs)) break
+
+            val iterationStart = System.currentTimeMillis()
+            if (direction == "up" && atStartOfScrollable(accessibilityService, swipe)) {
+                Log.i(TAG, "scroll: already at the top, not swiping (would pull to refresh)")
+                blockedAtStart = true
+                break
+            }
+            val before = settled ?: run {
+                val readStart = System.currentTimeMillis()
+                screenFingerprint(accessibilityService).also { lastReadMs = System.currentTimeMillis() - readStart }
+            }
+            val dispatched = accessibilityService.performScrollGestureWithHold(
+                swipe.startX, swipe.startY, swipe.endX, swipe.endY,
+                duration = ScrollGesture.SWIPE_DURATION_MS, holdAtEndMs = ScrollGesture.END_HOLD_MS
+            )
+            if (!dispatched) {
+                gestureFailed = true
+                break
+            }
+            scrolls++
+            settled = waitForScreenToSettle(accessibilityService, minOf(SCROLL_SETTLE_MAX_MS, remainingMs()))
+            moved = before != settled
+            lastIterationMs = System.currentTimeMillis() - iterationStart
+            Log.d(TAG, "scroll: swipe $scrolls $direction moved=$moved (${lastIterationMs}ms)")
+        }
+
+        val ui = getUi("interactable")
+        if (gestureFailed) {
+            return ScrollResult(
+                success = false,
+                moved = false,
+                scrolls = scrolls,
+                found = needle?.let { false },
+                dump = ui.dump,
+                nodeCount = ui.nodeCount,
+                error = "Scroll gesture was not dispatched"
+            )
+        }
+        return ScrollResult(
+            success = true,
+            moved = ScrollGesture.reportedMoved(scrolls, moved, blockedAtStart),
+            scrolls = scrolls,
+            found = needle?.let { matched != null },
+            matchedText = matched,
+            dump = ui.dump,
+            nodeCount = ui.nodeCount,
+            error = if (ui.success) null else ui.error
+        )
+    }
+
+    /**
+     * First text or content description containing [needle] on a node the user can actually see.
+     * Web views report nodes that are scrolled off screen, hence the visibility requirement. No
+     * depth cap: Maps nests ~22 deep.
+     */
+    private fun findVisibleText(node: AccessibilityNodeInfo, needle: String, screenWidth: Int, screenHeight: Int): String? {
+        // isVisibleToUser alone is not enough in a web view: nodes scrolled out of view can still
+        // report it, so their bounds must also be on screen. The web view's own node is skipped
+        // because its text is the page title, which is "visible" wherever the page is scrolled.
+        val isWebViewRoot = node.className?.toString() == "android.webkit.WebView"
+        if (node.isVisibleToUser && !isWebViewRoot) {
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            val area = ScrollGesture.Area(bounds.left, bounds.top, bounds.right, bounds.bottom)
+            if (ScrollGesture.isOnScreen(area, screenWidth, screenHeight)) {
+                val text = node.text?.toString()
+                if (ScrollGesture.containsText(text, needle)) return text
+                val desc = node.contentDescription?.toString()
+                if (ScrollGesture.containsText(desc, needle)) return desc
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            findVisibleText(child, needle, screenWidth, screenHeight)?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Whether the scrollables under the swipe's start point are all at their start, so that an
+     * "up" swipe (finger dragging down) would pull to refresh instead of scrolling. Every
+     * scrollable under the finger is considered, not just the innermost: a horizontal carousel
+     * sitting at its first item must not stop a list around it from scrolling up. False when no
+     * scrollable is reported there.
+     */
+    private fun atStartOfScrollable(accessibilityService: WhizAccessibilityService, swipe: ScrollGesture.Swipe): Boolean {
+        val root = accessibilityService.getCurrentRootNode() ?: return false
+        val scrollables = mutableListOf<AccessibilityNodeInfo>()
+        collectScrollablesAt(root, swipe.startX.toInt(), swipe.startY.toInt(), scrollables)
+        val canScrollBackward = scrollables.any { node ->
+            node.actionList.any {
+                it.id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD ||
+                    it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id
+            }
+        }
+        return ScrollGesture.blockedAtStart("up", scrollables.isNotEmpty(), canScrollBackward)
+    }
+
+    private fun collectScrollablesAt(node: AccessibilityNodeInfo, x: Int, y: Int, out: MutableList<AccessibilityNodeInfo>) {
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        if (node.isScrollable && node.isVisibleToUser && bounds.contains(x, y)) out.add(node)
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            collectScrollablesAt(child, x, y, out)
+        }
+    }
+
+    /**
+     * Every node's class, text, description and bounds on the current screen, for telling whether
+     * a swipe moved anything. Unlike [getUi] this leaves lastUiSnapshot alone.
+     */
+    private fun screenFingerprint(accessibilityService: WhizAccessibilityService): String? {
+        val root = accessibilityService.getCurrentRootNode() ?: return null
+        val sb = StringBuilder()
+        walkTreeForDump(root, 0, interactableOnly = false, sb, mutableMapOf(), intArrayOf(0))
+        return sb.toString()
+    }
+
+    /**
+     * Poll the screen until it reads the same twice in a row AND no content-changed event has
+     * arrived for [ScrollGesture.SETTLE_QUIET_MS], or [maxWaitMs] passes. Equal reads alone are
+     * not proof: node reads come from a cache that is only refreshed by events, so two reads taken
+     * while the content is still moving can both be stale. dispatchGesture only reports that the
+     * swipe was sent, so comparing the settled tree is the only movement signal there is.
+     */
+    private suspend fun waitForScreenToSettle(accessibilityService: WhizAccessibilityService, maxWaitMs: Long): String? {
+        val start = System.currentTimeMillis()
+        var last = screenFingerprint(accessibilityService)
+        while (System.currentTimeMillis() - start < maxWaitMs) {
+            delay(SCROLL_SETTLE_POLL_MS)
+            val current = screenFingerprint(accessibilityService)
+            val quietForMs = android.os.SystemClock.uptimeMillis() - WhizAccessibilityService.lastContentChangeUptimeMs
+            if (ScrollGesture.isSettled(sameAsLastRead = current == last, msSinceLastChange = quietForMs)) return current
+            last = current
+        }
+        return last
     }
 
     /**

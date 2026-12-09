@@ -30,7 +30,7 @@ class StuckReportTest {
 
     @Test
     fun `not attached for the generic ui tools`() {
-        for (t in listOf("agent_get_ui", "agent_click", "agent_insert_text", "agent_press_back", "agent_peek_app")) {
+        for (t in listOf("agent_get_ui", "agent_click", "agent_insert_text", "agent_scroll", "agent_press_back", "agent_peek_app")) {
             assertFalse(t, StuckReport.shouldAttach(t, failed(), true))
         }
     }

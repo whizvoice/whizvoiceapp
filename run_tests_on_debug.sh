@@ -77,7 +77,7 @@ USE_EMULATOR=false
 SINGLE_TEST=""
 SCREEN_AGENT_ONLY=false
 
-# The five instrumented screen agent tests (see README "screen agent tests"). Each runs in its
+# The six instrumented screen agent tests (see README "screen agent tests"). Each runs in its
 # own Gradle invocation, i.e. its own app process: they observe the Hilt-injected ToolExecutor
 # through the live app, and when several Hilt test classes share one process a MainActivity,
 # Service or static left by the previous class keeps the OLD component, so the tool runs but the
@@ -88,6 +88,7 @@ SCREEN_AGENT_CLASSES=(
     com.example.whiz.integration.WhatsAppDraftMessageTest
     com.example.whiz.integration.GoogleMapsDirectionsTest
     com.example.whiz.integration.YouTubeMusicTest
+    com.example.whiz.integration.AgentScrollTest
 )
 
 while [[ $# -gt 0 ]]; do
@@ -125,7 +126,7 @@ while [[ $# -gt 0 ]]; do
         *)
             echo "Unknown option: $1"
             echo "Usage: $0 [--clean] [--skip-unit] [--skip-app-install] [--emulator] [-v|--verbose] [--test <test_class_or_method>] [--screen-agent]"
-            echo "  --screen-agent   Run only the five instrumented screen agent tests (implies --skip-unit)"
+            echo "  --screen-agent   Run only the six instrumented screen agent tests (implies --skip-unit)"
             echo "Examples:"
             echo "  $0 --test com.example.whiz.integration.ChatViewModelIntegrationTest#botInterruption_allowsImmediateMessageSending"
             echo "  $0 --test com.example.whiz.integration.ChatViewModelIntegrationTest"

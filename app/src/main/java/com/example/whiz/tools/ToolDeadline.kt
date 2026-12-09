@@ -67,6 +67,7 @@ class ToolDeadline(
             "agent_peek_app" to 10_000L,
             "agent_click" to 5_000L,
             "agent_insert_text" to 5_000L,
+            "agent_scroll" to 25_000L,
             // maps_tools.py
             "agent_search_google_maps_location" to 25_000L,
             "agent_search_google_maps_phrase" to 25_000L,

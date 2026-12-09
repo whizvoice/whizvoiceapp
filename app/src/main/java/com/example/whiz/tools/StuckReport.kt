@@ -30,6 +30,7 @@ object StuckReport {
         "agent_get_ui",
         "agent_click",
         "agent_insert_text",
+        "agent_scroll",
         "agent_press_back",
         "agent_peek_app",
         "agent_launch_app",

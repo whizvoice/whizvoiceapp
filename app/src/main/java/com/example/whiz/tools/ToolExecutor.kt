@@ -89,6 +89,7 @@ class ToolExecutor @Inject constructor(
             "agent_get_ui" to "Works in any app: dump the current on-screen UI to get element_ids. Use this (then agent_click / agent_insert_text) to operate apps that have no dedicated tools, e.g. adding an item to a list in Keep Notes.",
             "agent_click" to "Works in any app: click an element by element_id from agent_get_ui.",
             "agent_insert_text" to "Works in any app: type into a text field by element_id from agent_get_ui.",
+            "agent_scroll" to "Works in any app: scroll the screen (down/up/left/right) to reveal more content; returns a fresh UI dump with element_ids.",
             "agent_press_back" to "Works in any app: press the system back button."
         )
     }
@@ -136,6 +137,7 @@ class ToolExecutor @Inject constructor(
         "agent_close_other_app" to setOf(A, U),
         "agent_click" to setOf(A, U),
         "agent_insert_text" to setOf(A, U),
+        "agent_scroll" to setOf(A, U),
         "agent_peek_app" to setOf(A, U),
         // Unlock only: intent/API based, work without the accessibility service.
         "agent_dial_phone_number" to setOf(U),
@@ -723,6 +725,9 @@ class ToolExecutor @Inject constructor(
                     }
                     "agent_insert_text" -> {
                         executeInsertText(requestId, params)
+                    }
+                    "agent_scroll" -> {
+                        executeScroll(requestId, params)
                     }
                     else -> {
                         Log.w(TAG, "Unknown tool: $toolName")
@@ -2916,6 +2921,52 @@ class ToolExecutor @Inject constructor(
                     toolName = "agent_click",
                     requestId = requestId,
                     error = "Failed to click element: ${e.message}"
+                )
+            )
+        }
+    }
+
+    private suspend fun executeScroll(requestId: String, params: JSONObject) {
+        try {
+            val direction = params.getString("direction")
+            val elementId = if (params.has("element_id") && !params.isNull("element_id")) {
+                params.getInt("element_id")
+            } else {
+                null
+            }
+            val untilText = if (params.has("until_text") && !params.isNull("until_text")) {
+                params.getString("until_text").takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+            Log.i(TAG, "agent_scroll invoked, direction=$direction, element_id=$elementId, until_text=$untilText")
+            val result = screenAgentTools.scroll(direction, elementId, untilText)
+            val resultJson = JSONObject().apply {
+                put("success", result.success)
+                result.moved?.let { put("moved", it) }
+                put("scrolls", result.scrolls)
+                result.found?.let { put("found", it) }
+                result.matchedText?.let { put("matched_text", it) }
+                put("dump", result.dump)
+                put("node_count", result.nodeCount)
+                result.error?.let { put("error", it) }
+            }
+            Log.i(TAG, "[TOOL_RESULT] agent_scroll result for requestId=$requestId: success=${result.success}, " +
+                "moved=${result.moved}, scrolls=${result.scrolls}, found=${result.found}, nodes=${result.nodeCount}")
+            emitResult(
+                ToolExecutionResult.Success(
+                    toolName = "agent_scroll",
+                    requestId = requestId,
+                    result = resultJson
+                )
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Error executing scroll", e)
+            emitResult(
+                ToolExecutionResult.Error(
+                    toolName = "agent_scroll",
+                    requestId = requestId,
+                    error = "Failed to scroll: ${e.message}"
                 )
             )
         }
