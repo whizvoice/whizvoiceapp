@@ -302,6 +302,11 @@ class ChatViewModel @Inject constructor(
     private val _isResponding = MutableStateFlow(false)
     val isResponding = _isResponding.asStateFlow()
 
+    // Brings the keyguard prompt back for a screen-agent tool parked until the phone is unlocked.
+    private fun retryUnlockPrompt(reason: String) {
+        com.example.whiz.MainActivity.userRepromptUnlockCallback?.invoke(reason)
+    }
+
     // --- Text-to-Speech State ---
     private val _isTTSInitialized = MutableStateFlow(false)
     val isTTSInitialized = _isTTSInitialized.asStateFlow() // Expose for testing
@@ -474,6 +479,9 @@ class ChatViewModel @Inject constructor(
                     if (transcription.isNotBlank()) {
                         Log.d(TAG, "Received voice transcription: '$transcription' (bubbleActive=$bubbleActive)")
                         voiceManager.lastProcessedTranscriptionSeq = emission.seq
+                        // Speaking while a tool is parked for unlock brings the prompt back
+                        // (no-op unless parked, locked, and the prompt is not already up).
+                        retryUnlockPrompt("utterance")
                         updateInputText(transcription, fromVoice = true)
                         sendUserInput(transcription)
                     }

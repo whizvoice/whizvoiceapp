@@ -58,22 +58,41 @@ Crucially, screenshots from failed tests will show up in whizvoiceapp/test_scree
 
 ### Screen Agent Tests
 
-To run screen agent integration tests (which use ~/android_screenshot_testing/android_accessibility_tester.py):
+The screen agent tests (SMS, WhatsApp, YouTube Music, Google Maps directions, media duck) are
+instrumented tests under `app/src/androidTest/.../integration/`. They need a physical phone and are
+skipped on CI/emulator. Run just those five with:
 
 ```
-cd whizvoiceapp && ./venv/bin/pytest run_screen_agent_tests.py
+cd whizvoiceapp && ./run_tests_on_debug.sh --screen-agent
 ```
 
-The test script automatically sources `export_anthropic_key.sh` to load the API key.
+### CI Emulator Snapshot: relinking WhatsApp
 
-To run a specific test:
-```
-cd whizvoiceapp && ./venv/bin/pytest run_screen_agent_tests.py::test_google_maps_ui_dump -v
-```
+The CI emulator snapshot (GitHub release `emulator-snapshot-x86_64-v<N>` on `whizvoice/whizvoiceapp`) has WhatsApp
+linked as a **companion device** of the Pixel 7a (+1 628-227-4544), not registered with its own number. That is what
+lets the phone and the snapshot stay logged in at the same time.
 
-Test output for screen agent tests is stored in whizvoiceapp/screen_agent_test_output directory:
-- **screen_agent_logcat.log** - Android logcat output during screen agent test execution
-- Screenshots from tests are also saved in this directory
+- The 7a must open WhatsApp at least every 14 days, or WhatsApp logs the snapshot out. Opening it after that does not
+  restore the link; the snapshot has to be relinked and re-uploaded.
+- Symptom: the WhatsApp test on CI lands on a logged-out or QR-code screen.
+
+To relink (about an hour, mostly upload time):
+
+1. Boot the snapshot's AVD interactively on a DigitalOcean General Purpose droplet (dedicated CPU, 4 vCPU / 16 GB,
+   Ubuntu 24.04) behind noVNC, with `-gpu swiftshader_indirect`. See `scripts/create-x86-snapshot-instructions.md` and
+   `scripts/setup-snapshot-droplet.sh`. Note the setup script creates a fresh AVD; restoring the existing snapshot onto
+   a new droplet with `scripts/avd-snapshot-download.sh` has not been tried yet.
+2. Open WhatsApp in the emulator. If it shows "You've been logged out", run `adb shell pm clear com.whatsapp` and reopen
+   it. Tap "Agree and continue", allow notifications, then on "Enter your phone number" open the three-dot menu and
+   choose the link-as-companion option. It shows a QR code.
+3. On the 7a: WhatsApp → three-dot menu → Linked devices → Link a device, and scan the QR code off the screen. Wait for
+   the chats to load in the emulator, then `adb shell pm grant com.whatsapp android.permission.READ_CONTACTS`.
+4. Power the emulator off cleanly (`adb shell reboot -p`), set `hw.keyboard = no` in the AVD's `config.ini` if it was
+   turned on for typing, boot with the CI settings and save `baseline_clean` (step 7 of the setup script), then upload:
+   `./scripts/avd-snapshot-upload.sh --version x86_64-v<N+1> --emulator-build <build id>`.
+5. Bump the version in `scripts/avd-snapshot-download.sh`, `.github/workflows/autofix-tests.yml` and
+   `.github/workflows/screen-agent-on-snapshot.yml`. If the droplet generated a new ADB key, update the
+   `ADB_PRIVATE_KEY` secret on both `whizvoice/whizvoiceapp` and `whizvoice/whizvoice`.
 
 ## Wake Word Detection Metrics
 

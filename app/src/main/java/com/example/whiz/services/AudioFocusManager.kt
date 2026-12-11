@@ -3,6 +3,7 @@ package com.example.whiz.services
 import android.content.Context
 import android.database.ContentObserver
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Handler
@@ -137,7 +138,7 @@ class AudioFocusManager @Inject constructor(
             // the other app. setWillPauseWhenDucked(true) opts us out of silent auto-ducking: we
             // receive AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK instead and attemptDuckingReRequest() puts
             // us back on top so the other app ducks for us. Do not remove. (Verified red->green by
-            // run_screen_agent_tests.py::test_google_maps_directions.)
+            // the Google Maps directions screen agent test, now GoogleMapsDirectionsTest.)
             .setWillPauseWhenDucked(true)
             // EXPERIMENT: force ducking even on apps that handle ducking themselves and ignore the
             // polite duck (Google Maps nav keeps its voice at full volume otherwise — confirmed via
@@ -160,7 +161,43 @@ class AudioFocusManager @Inject constructor(
         // Also partial-duck STREAM_MUSIC directly — the apps we care about (Maps nav, YouTube Music)
         // ignore focus ducking, so the stream-volume reduction is what actually quiets them. Idempotent.
         applyMediaStreamDuck()
+        routeVoiceToSpeaker()
         return _isDuckingActive.value
+    }
+
+    /**
+     * Whiz's TTS is USAGE_VOICE_COMMUNICATION (for HAL AEC), which the system routes to the EARPIECE
+     * in MODE_NORMAL — quiet, and already at max index so the volume keys can't raise it. For the
+     * listening session, ask for the built-in speaker instead. Only overrides the earpiece default:
+     * a headset / Bluetooth communication device is left alone.
+     */
+    private fun routeVoiceToSpeaker() {
+        try {
+            val current = audioManager.communicationDevice
+            if (current != null && current.type != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                Log.d(TAG, "Voice route: leaving communication device type=${current.type}")
+                return
+            }
+            val speaker = audioManager.availableCommunicationDevices
+                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            if (speaker == null) {
+                Log.w(TAG, "Voice route: no built-in speaker among communication devices")
+                return
+            }
+            val ok = audioManager.setCommunicationDevice(speaker)
+            Log.d(TAG, "Voice route: setCommunicationDevice(speaker) -> $ok (was type=${current?.type})")
+        } catch (e: Exception) {
+            Log.w(TAG, "Voice route: failed to route to speaker", e)
+        }
+    }
+
+    private fun clearVoiceRoute() {
+        try {
+            audioManager.clearCommunicationDevice()
+            Log.d(TAG, "Voice route: cleared communication device")
+        } catch (e: Exception) {
+            Log.w(TAG, "Voice route: failed to clear communication device", e)
+        }
     }
 
     /**
@@ -170,6 +207,7 @@ class AudioFocusManager @Inject constructor(
         // Restore STREAM_MUSIC first — media-duck state is independent of focus state, so it must run
         // even if the focus part below early-returns (e.g. focus already lost but media still ducked).
         restoreMediaStreamDuck()
+        clearVoiceRoute()
         if (!_isDuckingActive.value && duckingFocusRequest == null) return
         Log.d(TAG, "Abandoning ducking focus")
         duckingReRequestJob?.cancel()
