@@ -55,6 +55,7 @@ class DeviceControlTools @Inject constructor(
         @Volatile
         var bufferedPartialTimestamp: Long = 0L
 
+        private const val DAY_MILLIS = 24L * 60 * 60 * 1000
     }
 
     // Track flashlight state since CameraManager doesn't expose it directly
@@ -1139,6 +1140,196 @@ class DeviceControlTools @Inject constructor(
         val selected = primaryInfo ?: firstWritableInfo
         Log.i(TAG, "Selected calendar id=${selected?.calendarId} (primaryId=${primaryInfo?.calendarId}, firstWritableId=${firstWritableInfo?.calendarId})")
         return selected
+    }
+
+    /**
+     * Parse a calendar query time in the device's timezone. Accepts a full ISO local
+     * timestamp, one without seconds, or a bare date. A bare date means the start of that
+     * day, or the start of the next day when [endOfDayIfDateOnly] is set (so a date-only
+     * end bound includes the whole day).
+     */
+    private fun parseCalendarQueryTime(value: String, endOfDayIfDateOnly: Boolean): Long? {
+        for (pattern in listOf("yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm")) {
+            try {
+                SimpleDateFormat(pattern, Locale.US).parse(value)?.let { return it.time }
+            } catch (e: java.text.ParseException) {
+                // try the next pattern
+            }
+        }
+        return try {
+            val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(value) ?: return null
+            if (!endOfDayIfDateOnly) return date.time
+            java.util.Calendar.getInstance().apply {
+                time = date
+                add(java.util.Calendar.DAY_OF_YEAR, 1)
+            }.timeInMillis
+        } catch (e: java.text.ParseException) {
+            null
+        }
+    }
+
+    /**
+     * Read calendar events in a time window from the on-device Calendar Provider.
+     * Queries Instances rather than Events so recurring events are expanded into
+     * occurrences. Only sees calendars that are synced to this device and visible in the
+     * calendar app. Requires READ_CALENDAR (the caller checks and prompts).
+     */
+    fun getCalendarEvents(params: JSONObject): JSONObject {
+        val startStr = params.optString("start_time", "").trim()
+        val endStr = params.optString("end_time", "").trim()
+        val query = params.optString("query", "").trim()
+        val maxResults = params.optInt("max_results", 25).coerceIn(1, 100)
+
+        Log.i(TAG, "Getting calendar events: start='$startStr' end='$endStr' query='$query' max=$maxResults")
+
+        return try {
+            val startMillis = if (startStr.isEmpty()) System.currentTimeMillis() else
+                parseCalendarQueryTime(startStr, endOfDayIfDateOnly = false)
+                    ?: return JSONObject().apply {
+                        put("success", false)
+                        put("error", "Invalid start_time format. Use ISO 8601 (e.g., 2025-01-15T14:00:00)")
+                    }
+            val endMillis = if (endStr.isEmpty()) startMillis + 7 * DAY_MILLIS else
+                parseCalendarQueryTime(endStr, endOfDayIfDateOnly = true)
+                    ?: return JSONObject().apply {
+                        put("success", false)
+                        put("error", "Invalid end_time format. Use ISO 8601 (e.g., 2025-01-15T14:00:00)")
+                    }
+            if (endMillis <= startMillis) {
+                return JSONObject().apply {
+                    put("success", false)
+                    put("error", "end_time must be after start_time")
+                }
+            }
+
+            val localTz = TimeZone.getDefault()
+            val utc = TimeZone.getTimeZone("UTC")
+            val timeFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US)
+            val dayFormat = SimpleDateFormat("EEE", Locale.US)
+            val localDateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            // All-day events are stored as UTC midnights, so their dates are read in UTC.
+            val utcDateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = utc }
+            val utcDayFormat = SimpleDateFormat("EEE", Locale.US).apply { timeZone = utc }
+
+            // Local dates the window touches, for matching all-day events by date.
+            val windowFirstDate = localDateFormat.format(Date(startMillis))
+            val windowLastDate = localDateFormat.format(Date(endMillis - 1))
+
+            // Query a day wider on each side: an all-day event's UTC-midnight bounds are
+            // offset from the local day, so the exact window can miss or over-include it.
+            // Every row is then filtered precisely below.
+            val uri = CalendarContract.Instances.CONTENT_URI.buildUpon().also {
+                ContentUris.appendId(it, startMillis - DAY_MILLIS)
+                ContentUris.appendId(it, endMillis + DAY_MILLIS)
+            }.build()
+            val projection = arrayOf(
+                CalendarContract.Instances.TITLE,
+                CalendarContract.Instances.BEGIN,
+                CalendarContract.Instances.END,
+                CalendarContract.Instances.ALL_DAY,
+                CalendarContract.Instances.EVENT_LOCATION,
+                CalendarContract.Instances.DESCRIPTION,
+                CalendarContract.Instances.CALENDAR_DISPLAY_NAME,
+                CalendarContract.Instances.SELF_ATTENDEE_STATUS,
+                CalendarContract.Instances.STATUS
+            )
+
+            val events = JSONArray()
+            var matched = 0
+
+            context.contentResolver.query(
+                uri, projection,
+                "${CalendarContract.Instances.VISIBLE} = 1", null,
+                "${CalendarContract.Instances.BEGIN} ASC"
+            )?.use { cursor ->
+                val titleIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.TITLE)
+                val beginIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.BEGIN)
+                val endIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.END)
+                val allDayIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.ALL_DAY)
+                val locationIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.EVENT_LOCATION)
+                val descriptionIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.DESCRIPTION)
+                val calendarIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.CALENDAR_DISPLAY_NAME)
+                val selfStatusIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.SELF_ATTENDEE_STATUS)
+                val statusIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.STATUS)
+
+                while (cursor.moveToNext()) {
+                    if (cursor.getInt(statusIdx) == CalendarContract.Events.STATUS_CANCELED) continue
+                    if (cursor.getInt(selfStatusIdx) == CalendarContract.Attendees.ATTENDEE_STATUS_DECLINED) continue
+
+                    val begin = cursor.getLong(beginIdx)
+                    val end = cursor.getLong(endIdx)
+                    val allDay = cursor.getInt(allDayIdx) == 1
+                    val title = cursor.getString(titleIdx)?.takeIf { it.isNotBlank() } ?: "(No title)"
+                    val location = cursor.getString(locationIdx)?.takeIf { it.isNotBlank() }
+                    val description = cursor.getString(descriptionIdx)?.takeIf { it.isNotBlank() }
+
+                    // All-day: first and last (inclusive) dates the event covers.
+                    val allDayFirstDate = utcDateFormat.format(Date(begin))
+                    val allDayLastDate = utcDateFormat.format(Date(maxOf(begin, end - 1)))
+
+                    val inWindow = if (allDay) {
+                        allDayFirstDate <= windowLastDate && allDayLastDate >= windowFirstDate
+                    } else {
+                        // Overlaps the window; the first clause keeps zero-length events.
+                        (begin >= startMillis && begin < endMillis) || (begin < endMillis && end > startMillis)
+                    }
+                    if (!inWindow) continue
+
+                    if (query.isNotEmpty()) {
+                        val haystack = listOfNotNull(title, location, description).joinToString("\n")
+                        if (!haystack.contains(query, ignoreCase = true)) continue
+                    }
+
+                    matched++
+                    if (events.length() >= maxResults) continue
+
+                    events.put(JSONObject().apply {
+                        put("title", title)
+                        put("all_day", allDay)
+                        if (allDay) {
+                            put("start", allDayFirstDate)
+                            put("end", allDayLastDate)
+                            put("day", utcDayFormat.format(Date(begin)))
+                        } else {
+                            put("start", timeFormat.format(Date(begin)))
+                            put("end", timeFormat.format(Date(end)))
+                            put("day", dayFormat.format(Date(begin)))
+                        }
+                        location?.let { put("location", it) }
+                        description?.let { put("description", it.take(300)) }
+                        cursor.getString(calendarIdx)?.let { put("calendar", it) }
+                    })
+                }
+            } ?: return JSONObject().apply {
+                put("success", false)
+                put("error", "Calendar provider returned no result")
+            }
+
+            Log.i(TAG, "Calendar query matched $matched events, returning ${events.length()}")
+            JSONObject().apply {
+                put("success", true)
+                put("events", events)
+                put("count", events.length())
+                put("truncated", matched > events.length())
+                put("window_start", timeFormat.format(Date(startMillis)))
+                put("window_end", timeFormat.format(Date(endMillis)))
+                put("timezone", localTz.id)
+                put("message", if (matched == 0) "No calendar events found in that time range"
+                    else "Found $matched calendar event(s)")
+            }
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Calendar permission not granted", e)
+            JSONObject().apply {
+                put("success", false)
+                put("error", "Calendar permission not granted: ${e.message}")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read calendar events", e)
+            JSONObject().apply {
+                put("success", false)
+                put("error", "Failed to read calendar events: ${e.message}")
+            }
+        }
     }
 
     fun draftCalendarEvent(params: JSONObject): JSONObject {

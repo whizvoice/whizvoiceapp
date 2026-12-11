@@ -325,7 +325,7 @@ fun CalendarPermissionDialog(
         },
         text = {
             Text(
-                "Whiz needs access to your calendar to save events. Would you like to grant calendar permission now?",
+                "Whiz needs access to your calendar to read and save events. Would you like to grant calendar permission now?",
                 textAlign = TextAlign.Start,
                 modifier = Modifier.semantics {
                     contentDescription = "Calendar permission explanation"

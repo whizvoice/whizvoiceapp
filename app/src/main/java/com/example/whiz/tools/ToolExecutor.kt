@@ -657,6 +657,9 @@ class ToolExecutor @Inject constructor(
                     "agent_save_calendar_event" -> {
                         executeSaveCalendarEvent(requestId, params)
                     }
+                    "agent_get_calendar_events" -> {
+                        executeGetCalendarEvents(requestId, params)
+                    }
                     "agent_dial_phone_number" -> {
                         executeDeviceControlTool(toolName, requestId, params) { deviceControlTools.dialPhoneNumber(it) }
                     }
@@ -1961,6 +1964,160 @@ class ToolExecutor @Inject constructor(
     }
 
     /**
+     * Make sure every calendar permission in [permissions] is granted, showing the in-app
+     * permission dialog if not. Returns true once they are granted. Otherwise emits the
+     * tool's Error result itself and returns false, so the caller just returns.
+     *
+     * [action] completes "Cannot ... without calendar permission." in the error text.
+     * [reopenCalendarAfterGrant] brings Google Calendar back to the foreground after a
+     * grant that interrupted a bubble session (the save flow has a draft open there).
+     */
+    private suspend fun ensureCalendarPermissions(
+        toolName: String,
+        requestId: String,
+        permissions: List<String>,
+        action: String,
+        reopenCalendarAfterGrant: Boolean
+    ): Boolean {
+        fun allGranted() = permissions.all {
+            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }
+        if (allGranted()) return true
+
+        val permCallback = MainActivity.requestCalendarPermissionCallback
+        if (permCallback == null) {
+            Log.w(TAG, "Calendar permissions not granted and no permission callback available")
+            emitResult(
+                ToolExecutionResult.Error(
+                    toolName = toolName,
+                    requestId = requestId,
+                    error = "Calendar permission not granted and cannot request it (no active Activity)."
+                )
+            )
+            return false
+        }
+
+        Log.i(TAG, "Calendar permissions not granted - showing permission dialog")
+
+        // If bubble overlay is active, we need to bring MainActivity to foreground
+        // so the user can see the permission dialog
+        val wasBubbleActive = BubbleOverlayService.isActive
+        if (wasBubbleActive) {
+            Log.i(TAG, "Bubble overlay active - stopping bubble and bringing MainActivity to foreground for permission dialog")
+            BubbleOverlayService.stop(context, cancelInFlightTools = false)
+            val bringToFrontIntent = android.content.Intent(context, MainActivity::class.java).apply {
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            }
+            context.startActivity(bringToFrontIntent)
+            delay(500) // Let MainActivity come to foreground
+        }
+
+        emitResult(ToolExecutionResult.Status(
+            toolName = toolName,
+            requestId = requestId,
+            status = "waiting_for_calendar_permission",
+            message = "Calendar permission required. Waiting for user to grant."
+        ))
+        val granted = withTimeoutOrNull(60_000L) {
+            suspendCancellableCoroutine<Boolean> { cont ->
+                permCallback(
+                    { // onGranted
+                        Log.i(TAG, "User granted calendar permission")
+                        if (cont.isActive) cont.resume(true)
+                    },
+                    { // onDenied
+                        Log.i(TAG, "User denied calendar permission")
+                        if (cont.isActive) cont.resume(false)
+                    }
+                )
+            }
+        }
+
+        if (granted != true) {
+            val reason = if (granted == null) "Permission request timed out" else "User denied permission"
+            Log.i(TAG, "$reason for $toolName")
+            // Restore bubble if it was active
+            if (wasBubbleActive) {
+                BubbleOverlayService.pendingStartTimestamp = System.currentTimeMillis()
+                BubbleOverlayService.start(context)
+            }
+            emitResult(
+                ToolExecutionResult.Error(
+                    toolName = toolName,
+                    requestId = requestId,
+                    error = "$reason. Cannot $action without calendar permission."
+                )
+            )
+            return false
+        }
+
+        // Wait for permission to propagate, then restore bubble overlay
+        if (wasBubbleActive) {
+            // Poll until permission is actually usable (up to 3 seconds)
+            val permWaitStart = System.currentTimeMillis()
+            while (System.currentTimeMillis() - permWaitStart < 3000) {
+                if (allGranted()) {
+                    Log.i(TAG, "Calendar permissions confirmed after ${System.currentTimeMillis() - permWaitStart}ms")
+                    break
+                }
+                delay(200)
+            }
+            Log.i(TAG, "Restarting bubble overlay after permission grant")
+            BubbleOverlayService.pendingStartTimestamp = System.currentTimeMillis()
+            BubbleOverlayService.start(context)
+            if (reopenCalendarAfterGrant) {
+                // Bring Google Calendar back to foreground so bubble overlays on calendar, not chat
+                val calendarIntent = context.packageManager.getLaunchIntentForPackage("com.google.android.calendar")
+                if (calendarIntent != null) {
+                    calendarIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                    context.startActivity(calendarIntent)
+                    Log.i(TAG, "Brought Google Calendar back to foreground")
+                }
+            }
+            delay(500)
+        }
+        return true
+    }
+
+    /**
+     * Read calendar events from the on-device Calendar Provider.
+     * Checks READ_CALENDAR first and prompts the user if needed.
+     */
+    private suspend fun executeGetCalendarEvents(requestId: String, params: JSONObject) {
+        val toolName = "agent_get_calendar_events"
+        try {
+            val hasPermission = ensureCalendarPermissions(
+                toolName = toolName,
+                requestId = requestId,
+                permissions = listOf(Manifest.permission.READ_CALENDAR),
+                action = "read calendar events",
+                reopenCalendarAfterGrant = false
+            )
+            if (!hasPermission) return
+
+            val resultJson = deviceControlTools.getCalendarEvents(params)
+            Log.i(TAG, "[TOOL_RESULT] $toolName result for requestId=$requestId: count=${resultJson.optInt("count", -1)} success=${resultJson.optBoolean("success", false)}")
+
+            emitResult(
+                ToolExecutionResult.Success(
+                    toolName = toolName,
+                    requestId = requestId,
+                    result = resultJson
+                )
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Error executing $toolName", e)
+            emitResult(
+                ToolExecutionResult.Error(
+                    toolName = toolName,
+                    requestId = requestId,
+                    error = "Failed to read calendar events: ${e.message}"
+                )
+            )
+        }
+    }
+
+    /**
      * Save calendar event via ContentProvider insert, then dismiss the draft UI.
      * Checks WRITE_CALENDAR permission first and prompts user if needed.
      */
@@ -1969,102 +2126,14 @@ class ToolExecutor @Inject constructor(
             Log.i(TAG, "Saving calendar event via ContentProvider")
 
             // Check READ_CALENDAR + WRITE_CALENDAR permission and prompt user if needed
-            val hasCalendarPerms = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
-                && ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED
-            if (!hasCalendarPerms) {
-                val permCallback = MainActivity.requestCalendarPermissionCallback
-                if (permCallback != null) {
-                    Log.i(TAG, "Calendar permissions not granted - showing permission dialog")
-
-                    // If bubble overlay is active, we need to bring MainActivity to foreground
-                    // so the user can see the permission dialog
-                    val wasBubbleActive = BubbleOverlayService.isActive
-                    if (wasBubbleActive) {
-                        Log.i(TAG, "Bubble overlay active - stopping bubble and bringing MainActivity to foreground for permission dialog")
-                        BubbleOverlayService.stop(context, cancelInFlightTools = false)
-                        val bringToFrontIntent = android.content.Intent(context, MainActivity::class.java).apply {
-                            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-                        }
-                        context.startActivity(bringToFrontIntent)
-                        delay(500) // Let MainActivity come to foreground
-                    }
-
-                    emitResult(ToolExecutionResult.Status(
-                        toolName = "agent_save_calendar_event",
-                        requestId = requestId,
-                        status = "waiting_for_calendar_permission",
-                        message = "Calendar permission required. Waiting for user to grant."
-                    ))
-                    val granted = withTimeoutOrNull(60_000L) {
-                        suspendCancellableCoroutine<Boolean> { cont ->
-                            permCallback(
-                                { // onGranted
-                                    Log.i(TAG, "User granted calendar permission")
-                                    if (cont.isActive) cont.resume(true)
-                                },
-                                { // onDenied
-                                    Log.i(TAG, "User denied calendar permission")
-                                    if (cont.isActive) cont.resume(false)
-                                }
-                            )
-                        }
-                    }
-
-                    if (granted != true) {
-                        val reason = if (granted == null) "Permission request timed out" else "User denied permission"
-                        Log.i(TAG, "$reason for calendar save")
-                        // Restore bubble if it was active
-                        if (wasBubbleActive) {
-                            BubbleOverlayService.pendingStartTimestamp = System.currentTimeMillis()
-                            BubbleOverlayService.start(context)
-                        }
-                        emitResult(
-                            ToolExecutionResult.Error(
-                                toolName = "agent_save_calendar_event",
-                                requestId = requestId,
-                                error = "$reason. Cannot save calendar event without calendar permission."
-                            )
-                        )
-                        return
-                    }
-
-                    // Wait for permission to propagate, then restore bubble overlay
-                    if (wasBubbleActive) {
-                        // Poll until permission is actually usable (up to 3 seconds)
-                        val permWaitStart = System.currentTimeMillis()
-                        while (System.currentTimeMillis() - permWaitStart < 3000) {
-                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED
-                                && ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED) {
-                                Log.i(TAG, "Calendar permissions confirmed after ${System.currentTimeMillis() - permWaitStart}ms")
-                                break
-                            }
-                            delay(200)
-                        }
-                        // Restart bubble overlay and bring calendar back to foreground
-                        Log.i(TAG, "Restarting bubble overlay after permission grant")
-                        BubbleOverlayService.pendingStartTimestamp = System.currentTimeMillis()
-                        BubbleOverlayService.start(context)
-                        // Bring Google Calendar back to foreground so bubble overlays on calendar, not chat
-                        val calendarIntent = context.packageManager.getLaunchIntentForPackage("com.google.android.calendar")
-                        if (calendarIntent != null) {
-                            calendarIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-                            context.startActivity(calendarIntent)
-                            Log.i(TAG, "Brought Google Calendar back to foreground")
-                        }
-                        delay(500)
-                    }
-                } else {
-                    Log.w(TAG, "Calendar permissions not granted and no permission callback available")
-                    emitResult(
-                        ToolExecutionResult.Error(
-                            toolName = "agent_save_calendar_event",
-                            requestId = requestId,
-                            error = "Calendar permission not granted and cannot request it (no active Activity)."
-                        )
-                    )
-                    return
-                }
-            }
+            val hasPermission = ensureCalendarPermissions(
+                toolName = "agent_save_calendar_event",
+                requestId = requestId,
+                permissions = listOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR),
+                action = "save calendar event",
+                reopenCalendarAfterGrant = true
+            )
+            if (!hasPermission) return
 
             // Insert event via ContentProvider
             val resultJson = deviceControlTools.saveCalendarEventViaContentProvider(params)
@@ -2509,7 +2578,7 @@ class ToolExecutor @Inject constructor(
 
     // Method to list available tools (useful for discovery)
     fun getAvailableTools(): List<String> {
-        return listOf("agent_launch_app", "agent_whatsapp_select_chat", "agent_whatsapp_draft_message", "agent_whatsapp_send_message", "agent_sms_select_chat", "agent_sms_draft_message", "agent_sms_send_message", "agent_dismiss_draft", "agent_disable_continuous_listening", "agent_set_tts_enabled", "agent_play_youtube_music", "agent_queue_youtube_music", "agent_search_google_maps_location", "agent_search_google_maps_phrase", "agent_get_google_maps_directions", "agent_recenter_google_maps", "agent_fullscreen_google_maps", "agent_select_location_from_list", "agent_set_alarm", "agent_set_timer", "agent_dismiss_alarm", "agent_dismiss_timer", "agent_stop_ringing", "agent_get_next_alarm", "agent_delete_alarm", "agent_dismiss_amdroid_alarm", "agent_toggle_flashlight", "agent_draft_calendar_event", "agent_save_calendar_event", "agent_dial_phone_number", "agent_set_volume", "agent_lookup_phone_contacts")
+        return listOf("agent_launch_app", "agent_whatsapp_select_chat", "agent_whatsapp_draft_message", "agent_whatsapp_send_message", "agent_sms_select_chat", "agent_sms_draft_message", "agent_sms_send_message", "agent_dismiss_draft", "agent_disable_continuous_listening", "agent_set_tts_enabled", "agent_play_youtube_music", "agent_queue_youtube_music", "agent_search_google_maps_location", "agent_search_google_maps_phrase", "agent_get_google_maps_directions", "agent_recenter_google_maps", "agent_fullscreen_google_maps", "agent_select_location_from_list", "agent_set_alarm", "agent_set_timer", "agent_dismiss_alarm", "agent_dismiss_timer", "agent_stop_ringing", "agent_get_next_alarm", "agent_delete_alarm", "agent_dismiss_amdroid_alarm", "agent_toggle_flashlight", "agent_draft_calendar_event", "agent_save_calendar_event", "agent_get_calendar_events", "agent_dial_phone_number", "agent_set_volume", "agent_lookup_phone_contacts")
     }
     
     private suspend fun executeLogHealthData(requestId: String, params: JSONObject) {
