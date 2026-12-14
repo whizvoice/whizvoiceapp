@@ -74,6 +74,12 @@ class VoiceManager @Inject constructor(
                     _isScreenLocked.value = true
                     isWakeWordActiveSession = false
                     audioFocusManager.abandonDuckingFocus()
+                    // Cut off a reply that is being spoken from the bubble. Unconditional rather
+                    // than gated on isSpeaking, which is false for ~700ms after speak() (bug #1516).
+                    if (!lockScreenAllowsVoice()) {
+                        Log.d(TAG, "Screen turned off - stopping TTS")
+                        ttsManager.stop()
+                    }
                     // Stop and completely destroy the recognizer when screen turns off
                     if (isListening.value) {
                         stopListening()
@@ -292,6 +298,14 @@ class VoiceManager @Inject constructor(
         }
     }
     
+    /** The lock-screen rule shared by the mic ([shouldBeListening]) and TTS ([shouldEnableTTS]). */
+    fun lockScreenAllowsVoice(): Boolean = LockScreenVoicePolicy.voiceAllowed(
+        screenLocked = isScreenLocked.value,
+        wakeWordSession = isWakeWordActiveSession,
+        inForeground = appLifecycleService.isInForeground(),
+        awaitingUnlockForTool = isAwaitingUnlockForTool,
+    )
+
     private fun isInTTSWithListeningMode(): Boolean {
         return BubbleOverlayService.isActive &&
                BubbleOverlayService.bubbleListeningMode == ListeningMode.TTS_WITH_LISTENING
@@ -335,7 +349,7 @@ class VoiceManager @Inject constructor(
         // lock-screen exception below would otherwise fail).
         val should = continuousListeningEnabled && (isInForeground || isBubbleActive || isAwaitingUnlockForTool) &&
                     hasPermission && notSpeaking && bubbleAllowsListening &&
-                    (screenNotLocked || isWakeWordActiveSession || isInForeground || isAwaitingUnlockForTool)
+                    lockScreenAllowsVoice()
 
         Log.d(TAG, "shouldBeListening check: continuousEnabled=$continuousListeningEnabled, " +
                 "foreground=$isInForeground, bubble=$isBubbleActive, bubbleMode=$bubbleMode, " +
@@ -781,6 +795,13 @@ class VoiceManager @Inject constructor(
         val voiceEnabled = _isVoiceResponseEnabled.value
 
         Log.d(TAG, "shouldEnableTTS: bubbleActive=$bubbleActive, bubbleMode=$bubbleMode, voiceEnabled=$voiceEnabled")
+
+        // The mic stops when the screen locks; so does the voice. Without this a reply that
+        // arrives after the user locked the phone is spoken from the bubble into a dark screen.
+        if (!lockScreenAllowsVoice()) {
+            Log.d(TAG, "shouldEnableTTS: Returning false - screen is locked")
+            return false
+        }
 
         // If bubble is active, use bubble mode to determine TTS state
         if (bubbleActive) {

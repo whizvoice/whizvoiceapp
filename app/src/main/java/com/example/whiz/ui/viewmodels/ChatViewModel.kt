@@ -2152,6 +2152,13 @@ class ChatViewModel @Inject constructor(
                 pendingTTSMessage = null
                 return
             }
+            // The bubble bypass above must not outlive the screen: a reply queued while the user
+            // was talking is dropped if they have locked the phone since.
+            if (!voiceManager.lockScreenAllowsVoice()) {
+                Log.d(TAG, "startQueuedTTS: skipping - screen is locked")
+                pendingTTSMessage = null
+                return
+            }
             Log.d(TAG, "Starting queued TTS after user finished speaking: '$message'")
             // Full-duplex: keep mic active when AEC/headphones available
             if (isListening.value && !voiceManager.isFullDuplexAvailable()) {
