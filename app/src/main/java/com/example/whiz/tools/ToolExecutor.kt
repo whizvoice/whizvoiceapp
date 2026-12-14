@@ -143,6 +143,7 @@ class ToolExecutor @Inject constructor(
         "agent_dial_phone_number" to setOf(U),
         "agent_save_calendar_event" to setOf(U),
         "agent_draft_calendar_event" to setOf(U),
+        "agent_edit_calendar_event" to setOf(U),
         "agent_log_health_data" to setOf(U),
         "agent_open_health_app_settings" to setOf(U),
         "agent_delete_alarm" to setOf(U),
@@ -656,6 +657,9 @@ class ToolExecutor @Inject constructor(
                     }
                     "agent_save_calendar_event" -> {
                         executeSaveCalendarEvent(requestId, params)
+                    }
+                    "agent_edit_calendar_event" -> {
+                        executeEditCalendarEvent(requestId, params)
                     }
                     "agent_get_calendar_events" -> {
                         executeGetCalendarEvents(requestId, params)
@@ -2149,81 +2153,7 @@ class ToolExecutor @Inject constructor(
                 val accountType = resultJson.optString("account_type", "")
                 val eventUri = resultJson.optString("event_uri", "")
 
-                // Request a sync so Google Calendar's internal cache picks up our insert.
-                // Without this, EventInfoActivity shows "The requested event was not found".
-                // The sync can take 6-15+ seconds (JobScheduler delay + network), so we wait.
-                try {
-                    val account = android.accounts.Account(accountName, accountType)
-                    val extras = android.os.Bundle().apply {
-                        putBoolean(android.content.ContentResolver.SYNC_EXTRAS_MANUAL, true)
-                        putBoolean(android.content.ContentResolver.SYNC_EXTRAS_EXPEDITED, true)
-                    }
-                    android.content.ContentResolver.requestSync(account, android.provider.CalendarContract.AUTHORITY, extras)
-                    Log.i(TAG, "Requested calendar sync for account=$accountName ($accountType)")
-
-                    // Wait for sync to start, then wait for it to finish
-                    val syncStart = System.currentTimeMillis()
-                    val syncTimeout = 20_000L // 20s — sync can take a while via JobScheduler
-
-                    // Phase 1: wait for sync to become active
-                    var syncStarted = false
-                    while (System.currentTimeMillis() - syncStart < syncTimeout) {
-                        if (android.content.ContentResolver.isSyncActive(account, android.provider.CalendarContract.AUTHORITY)) {
-                            syncStarted = true
-                            Log.i(TAG, "Calendar sync started after ${System.currentTimeMillis() - syncStart}ms")
-                            break
-                        }
-                        delay(200)
-                    }
-
-                    if (syncStarted) {
-                        // Phase 2: wait for sync to complete
-                        while (System.currentTimeMillis() - syncStart < syncTimeout) {
-                            if (!android.content.ContentResolver.isSyncActive(account, android.provider.CalendarContract.AUTHORITY)) {
-                                Log.i(TAG, "Calendar sync completed after ${System.currentTimeMillis() - syncStart}ms")
-                                break
-                            }
-                            delay(200)
-                        }
-                    }
-
-                    val elapsed = System.currentTimeMillis() - syncStart
-                    if (elapsed >= syncTimeout) {
-                        Log.w(TAG, "Calendar sync timed out after ${syncTimeout}ms, proceeding anyway")
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Calendar sync wait failed (non-fatal): ${e.message}")
-                }
-
-                // Open the event in Google Calendar
-                if (eventUri.isNotEmpty()) {
-                    val uri = android.net.Uri.parse(eventUri)
-                    val eventDetails = context.contentResolver.query(
-                        uri, arrayOf("_id", "dtstart", "dtend"), null, null, null
-                    )?.use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            Triple(
-                                cursor.getLong(cursor.getColumnIndexOrThrow("_id")),
-                                cursor.getLong(cursor.getColumnIndexOrThrow("dtstart")),
-                                cursor.getLong(cursor.getColumnIndexOrThrow("dtend"))
-                            )
-                        } else null
-                    }
-
-                    if (eventDetails != null) {
-                        val (eventId, beginTime, endTime) = eventDetails
-                        Log.i(TAG, "Opening event (id=$eventId, begin=$beginTime, end=$endTime): $eventUri")
-                        val viewIntent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
-                            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                            setPackage("com.google.android.calendar")
-                            putExtra("beginTime", beginTime)
-                            putExtra("endTime", endTime)
-                        }
-                        context.startActivity(viewIntent)
-                    } else {
-                        Log.w(TAG, "Event not found in ContentProvider after insert: $eventUri")
-                    }
-                }
+                syncAndShowCalendarEvent(accountName, accountType, eventUri)
             }
 
             emitResult(
@@ -2242,6 +2172,145 @@ class ToolExecutor @Inject constructor(
                     error = "Failed to save calendar event: ${e.message}"
                 )
             )
+        }
+    }
+
+    /**
+     * Change an existing calendar event via the Calendar Provider, then sync and show it.
+     * Checks READ_CALENDAR + WRITE_CALENDAR first and prompts the user if needed.
+     */
+    private suspend fun executeEditCalendarEvent(requestId: String, params: JSONObject) {
+        val toolName = "agent_edit_calendar_event"
+        try {
+            val hasPermission = ensureCalendarPermissions(
+                toolName = toolName,
+                requestId = requestId,
+                permissions = listOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR),
+                action = "edit calendar event",
+                reopenCalendarAfterGrant = false
+            )
+            if (!hasPermission) return
+
+            val outcome = deviceControlTools.editCalendarEvent(params)
+            Log.i(TAG, "[TOOL_RESULT] $toolName result for requestId=$requestId: ${outcome.result.toString(2)}")
+
+            outcome.show?.let { show ->
+                syncAndShowCalendarEvent(
+                    show.accountName, show.accountType, show.eventUri,
+                    beginMillis = show.beginMillis, endMillis = show.endMillis
+                )
+            }
+
+            emitResult(
+                ToolExecutionResult.Success(
+                    toolName = toolName,
+                    requestId = requestId,
+                    result = outcome.result
+                )
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Error executing $toolName", e)
+            emitResult(
+                ToolExecutionResult.Error(
+                    toolName = toolName,
+                    requestId = requestId,
+                    error = "Failed to edit calendar event: ${e.message}"
+                )
+            )
+        }
+    }
+
+    /**
+     * After a calendar write: ask the account to sync, wait for that sync, then open the event in
+     * Google Calendar. Shared by save and edit.
+     *
+     * [beginMillis] / [endMillis] say which occurrence to show. Left null, the event's own
+     * dtstart/dtend are used, which is right for a one-off; an edit passes them because a
+     * repeating event's row has no dtend and its dtstart is the first occurrence, not the edited one.
+     */
+    private suspend fun syncAndShowCalendarEvent(
+        accountName: String,
+        accountType: String,
+        eventUri: String,
+        beginMillis: Long? = null,
+        endMillis: Long? = null
+    ) {
+        // Request a sync so Google Calendar's internal cache picks up our write.
+        // Without this, EventInfoActivity shows "The requested event was not found".
+        // The sync can take 6-15+ seconds (JobScheduler delay + network), so we wait.
+        try {
+            val account = android.accounts.Account(accountName, accountType)
+            val extras = android.os.Bundle().apply {
+                putBoolean(android.content.ContentResolver.SYNC_EXTRAS_MANUAL, true)
+                putBoolean(android.content.ContentResolver.SYNC_EXTRAS_EXPEDITED, true)
+            }
+            android.content.ContentResolver.requestSync(account, android.provider.CalendarContract.AUTHORITY, extras)
+            Log.i(TAG, "Requested calendar sync for account=$accountName ($accountType)")
+
+            // Wait for sync to start, then wait for it to finish
+            val syncStart = System.currentTimeMillis()
+            val syncTimeout = 20_000L // 20s — sync can take a while via JobScheduler
+
+            // Phase 1: wait for sync to become active
+            var syncStarted = false
+            while (System.currentTimeMillis() - syncStart < syncTimeout) {
+                if (android.content.ContentResolver.isSyncActive(account, android.provider.CalendarContract.AUTHORITY)) {
+                    syncStarted = true
+                    Log.i(TAG, "Calendar sync started after ${System.currentTimeMillis() - syncStart}ms")
+                    break
+                }
+                delay(200)
+            }
+
+            if (syncStarted) {
+                // Phase 2: wait for sync to complete
+                while (System.currentTimeMillis() - syncStart < syncTimeout) {
+                    if (!android.content.ContentResolver.isSyncActive(account, android.provider.CalendarContract.AUTHORITY)) {
+                        Log.i(TAG, "Calendar sync completed after ${System.currentTimeMillis() - syncStart}ms")
+                        break
+                    }
+                    delay(200)
+                }
+            }
+
+            val elapsed = System.currentTimeMillis() - syncStart
+            if (elapsed >= syncTimeout) {
+                Log.w(TAG, "Calendar sync timed out after ${syncTimeout}ms, proceeding anyway")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Calendar sync wait failed (non-fatal): ${e.message}")
+        }
+
+        // Open the event in Google Calendar
+        if (eventUri.isNotEmpty()) {
+            val uri = android.net.Uri.parse(eventUri)
+            val eventDetails = context.contentResolver.query(
+                uri, arrayOf("_id", "dtstart", "dtend"), null, null, null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    Triple(
+                        cursor.getLong(cursor.getColumnIndexOrThrow("_id")),
+                        cursor.getLong(cursor.getColumnIndexOrThrow("dtstart")),
+                        cursor.getLong(cursor.getColumnIndexOrThrow("dtend"))
+                    )
+                } else null
+            }
+
+            if (eventDetails != null) {
+                val eventId = eventDetails.first
+                val beginTime = beginMillis ?: eventDetails.second
+                val endTime = endMillis ?: eventDetails.third
+                Log.i(TAG, "Opening event (id=$eventId, begin=$beginTime, end=$endTime): $eventUri")
+                val viewIntent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    setPackage("com.google.android.calendar")
+                    putExtra("beginTime", beginTime)
+                    putExtra("endTime", endTime)
+                }
+                context.startActivity(viewIntent)
+            } else {
+                Log.w(TAG, "Event not found in ContentProvider after write: $eventUri")
+            }
         }
     }
 
@@ -2578,7 +2647,7 @@ class ToolExecutor @Inject constructor(
 
     // Method to list available tools (useful for discovery)
     fun getAvailableTools(): List<String> {
-        return listOf("agent_launch_app", "agent_whatsapp_select_chat", "agent_whatsapp_draft_message", "agent_whatsapp_send_message", "agent_sms_select_chat", "agent_sms_draft_message", "agent_sms_send_message", "agent_dismiss_draft", "agent_disable_continuous_listening", "agent_set_tts_enabled", "agent_play_youtube_music", "agent_queue_youtube_music", "agent_search_google_maps_location", "agent_search_google_maps_phrase", "agent_get_google_maps_directions", "agent_recenter_google_maps", "agent_fullscreen_google_maps", "agent_select_location_from_list", "agent_set_alarm", "agent_set_timer", "agent_dismiss_alarm", "agent_dismiss_timer", "agent_stop_ringing", "agent_get_next_alarm", "agent_delete_alarm", "agent_dismiss_amdroid_alarm", "agent_toggle_flashlight", "agent_draft_calendar_event", "agent_save_calendar_event", "agent_get_calendar_events", "agent_dial_phone_number", "agent_set_volume", "agent_lookup_phone_contacts")
+        return listOf("agent_launch_app", "agent_whatsapp_select_chat", "agent_whatsapp_draft_message", "agent_whatsapp_send_message", "agent_sms_select_chat", "agent_sms_draft_message", "agent_sms_send_message", "agent_dismiss_draft", "agent_disable_continuous_listening", "agent_set_tts_enabled", "agent_play_youtube_music", "agent_queue_youtube_music", "agent_search_google_maps_location", "agent_search_google_maps_phrase", "agent_get_google_maps_directions", "agent_recenter_google_maps", "agent_fullscreen_google_maps", "agent_select_location_from_list", "agent_set_alarm", "agent_set_timer", "agent_dismiss_alarm", "agent_dismiss_timer", "agent_stop_ringing", "agent_get_next_alarm", "agent_delete_alarm", "agent_dismiss_amdroid_alarm", "agent_toggle_flashlight", "agent_draft_calendar_event", "agent_save_calendar_event", "agent_edit_calendar_event", "agent_get_calendar_events", "agent_dial_phone_number", "agent_set_volume", "agent_lookup_phone_contacts")
     }
     
     private suspend fun executeLogHealthData(requestId: String, params: JSONObject) {

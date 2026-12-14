@@ -1087,6 +1087,457 @@ class DeviceControlTools @Inject constructor(
         }
     }
 
+    /** Where to point the calendar app after an edit: the row written and the occurrence affected. */
+    data class CalendarShowTarget(
+        val eventUri: String,
+        val accountName: String,
+        val accountType: String,
+        val beginMillis: Long,
+        val endMillis: Long,
+    )
+
+    /** [result] goes back to the model; [show] is null when nothing was written. */
+    data class CalendarEditOutcome(val result: JSONObject, val show: CalendarShowTarget?)
+
+    /** One occurrence of an event as the provider reports it, plus what an edit needs to know. */
+    private data class CalendarOccurrence(
+        val facts: CalendarEditPlanner.EventFacts,
+        val accountName: String,
+        val accountType: String,
+    )
+
+    /**
+     * Find the occurrence of [eventId] that starts at [occurrenceStart], written the way
+     * getCalendarEvents prints a start (local "yyyy-MM-dd'T'HH:mm", or "yyyy-MM-dd" for an
+     * all-day event). Null when there is none, which means the model's view is stale or it
+     * paired the wrong id with the wrong time; either way nothing should be written.
+     */
+    private fun findCalendarOccurrence(eventId: Long, occurrenceStart: String): CalendarOccurrence? {
+        val around = parseCalendarQueryTime(occurrenceStart, endOfDayIfDateOnly = false) ?: return null
+        val utcDateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+
+        // A day either side: an all-day occurrence is stored at UTC midnight, off from the local day.
+        val uri = CalendarContract.Instances.CONTENT_URI.buildUpon().also {
+            ContentUris.appendId(it, around - DAY_MILLIS)
+            ContentUris.appendId(it, around + DAY_MILLIS)
+        }.build()
+        val projection = arrayOf(
+            CalendarContract.Instances.BEGIN,
+            CalendarContract.Instances.END,
+            CalendarContract.Instances.ALL_DAY,
+            CalendarContract.Instances.CALENDAR_ACCESS_LEVEL,
+            CalendarContract.Instances.ORGANIZER,
+            CalendarContract.Instances.OWNER_ACCOUNT
+        )
+        var begin = -1L
+        var end = -1L
+        var allDay = false
+        var accessLevel = 0
+        var organizer: String? = null
+        var ownerAccount: String? = null
+        var found = false
+        context.contentResolver.query(
+            uri, projection,
+            "${CalendarContract.Instances.EVENT_ID} = ?", arrayOf(eventId.toString()), null
+        )?.use { cursor ->
+            while (cursor.moveToNext() && !found) {
+                val rowBegin = cursor.getLong(0)
+                val rowAllDay = cursor.getInt(2) == 1
+                val matches = if (rowAllDay) utcDateFormat.format(Date(rowBegin)) == occurrenceStart
+                else rowBegin / 60_000 == around / 60_000 // starts are printed to the minute
+                if (!matches) continue
+                found = true
+                begin = rowBegin
+                end = cursor.getLong(1)
+                allDay = rowAllDay
+                accessLevel = cursor.getInt(3)
+                organizer = cursor.getString(4)
+                ownerAccount = cursor.getString(5)
+            }
+        }
+        if (!found) return null
+
+        // Series bookkeeping lives on the Events row, not on the expanded instance.
+        val eventProjection = arrayOf(
+            CalendarContract.Events.RRULE,
+            CalendarContract.Events.ORIGINAL_ID,
+            CalendarContract.Events.ORIGINAL_INSTANCE_TIME,
+            CalendarContract.Events.ACCOUNT_NAME,
+            CalendarContract.Events.ACCOUNT_TYPE,
+            CalendarContract.Events._SYNC_ID,
+            CalendarContract.Events.RDATE,
+            CalendarContract.Events.EXDATE,
+            CalendarContract.Events.EXRULE
+        )
+        return context.contentResolver.query(
+            ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId),
+            eventProjection, null, null, null
+        )?.use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            val originalId = if (cursor.isNull(1)) null else cursor.getLong(1)
+            val seriesId = originalId ?: eventId
+            val hasExceptionRows = context.contentResolver.query(
+                CalendarContract.Events.CONTENT_URI, arrayOf(CalendarContract.Events._ID),
+                "${CalendarContract.Events.ORIGINAL_ID} = ?", arrayOf(seriesId.toString()), null
+            )?.use { it.count > 0 } ?: false
+            // Occurrences can also be removed or added on the series row itself, as lists of
+            // start instants (EXDATE / RDATE) or an exclusion rule. Those instants would not
+            // follow a shifted start: removed occurrences would come back at the new time.
+            // (When this row is an exception, hasExceptionRows is already true.)
+            val hasDateLists = originalId == null &&
+                (6..8).any { !cursor.getString(it).isNullOrBlank() }
+            val seriesHasExceptions = hasExceptionRows || hasDateLists
+            CalendarOccurrence(
+                facts = CalendarEditPlanner.EventFacts(
+                    eventId = eventId,
+                    // A series row: it repeats by rule, or only through a list of extra dates.
+                    hasRrule = !cursor.getString(0).isNullOrBlank() || !cursor.getString(6).isNullOrBlank(),
+                    originalId = originalId,
+                    originalInstanceTime = if (cursor.isNull(2)) null else cursor.getLong(2),
+                    seriesHasExceptions = seriesHasExceptions,
+                    // Only consulted for a series row (hasRrule), where this row is the series.
+                    seriesSynced = !cursor.getString(5).isNullOrBlank(),
+                    allDay = allDay,
+                    instanceBegin = begin,
+                    instanceEnd = end,
+                    calendarAccessLevel = accessLevel,
+                    organizer = organizer,
+                    ownerAccount = ownerAccount,
+                ),
+                accountName = cursor.getString(3) ?: "",
+                accountType = cursor.getString(4) ?: "",
+            )
+        }
+    }
+
+    private fun parseAttendeeEmails(params: JSONObject, key: String): List<String> =
+        if (!params.has(key) || params.isNull(key)) emptyList()
+        else params.getString(key).split(",").map { it.trim() }.filter { it.contains("@") }
+
+    /**
+     * Change an existing calendar event through the Calendar Provider. [CalendarEditPlanner]
+     * decides what to write from the event's facts and the requested scope; this function looks
+     * the occurrence up, carries the plan out, and reports what changed. Only the fields present
+     * in [params] change. Requires READ_CALENDAR and WRITE_CALENDAR (the caller checks and prompts).
+     */
+    fun editCalendarEvent(params: JSONObject): CalendarEditOutcome {
+        fun refuse(error: String) = CalendarEditOutcome(
+            JSONObject().apply {
+                put("success", false)
+                put("error", error)
+            },
+            null
+        )
+
+        Log.i(TAG, "editCalendarEvent called with params: ${params.toString(2)}")
+        return try {
+            val eventId = params.optLong("event_id", -1L)
+            val occurrenceStart = params.optString("occurrence_start", "").trim()
+            if (eventId < 0 || occurrenceStart.isEmpty()) {
+                return refuse("event_id and occurrence_start are required. Call agent_get_calendar_events first.")
+            }
+            val occurrence = findCalendarOccurrence(eventId, occurrenceStart)
+                ?: return refuse(
+                    "No event with that id starts at $occurrenceStart. Call agent_get_calendar_events " +
+                        "again and use the event_id and start it returns."
+                )
+            val facts = occurrence.facts
+
+            fun text(key: String): String? = if (params.has(key) && !params.isNull(key)) params.getString(key) else null
+            if (text("title")?.isBlank() == true) return refuse("title cannot be empty.")
+            val times = mutableMapOf<String, Long>()
+            for (key in listOf("begin_time", "end_time")) {
+                val value = text(key) ?: continue
+                times[key] = CalendarEditPlanner.parseEditTime(
+                    value, facts.allDay, TimeZone.getDefault(), isEnd = key == "end_time"
+                )
+                    ?: return refuse(
+                        "Invalid $key. Use 2025-01-15T14:00:00 for a timed event or 2025-01-15 for an all-day event."
+                    )
+            }
+            val changes = CalendarEditPlanner.Changes(
+                title = text("title"),
+                location = text("location"),
+                description = text("description"),
+                newBegin = times["begin_time"],
+                newEnd = times["end_time"],
+                addAttendees = parseAttendeeEmails(params, "add_attendees"),
+                removeAttendees = parseAttendeeEmails(params, "remove_attendees"),
+            )
+            val changed = JSONArray().apply {
+                if (changes.title != null) put("title")
+                if (changes.location != null) put("location")
+                if (changes.description != null) put("description")
+                if (changes.newBegin != null) put("begin_time")
+                if (changes.newEnd != null) put("end_time")
+                if (changes.addAttendees.isNotEmpty()) put("attendees")
+                if (changes.removeAttendees.isNotEmpty()) put("remove_attendees")
+            }
+            if (changed.length() == 0) return refuse("Nothing to change: pass at least one field to edit.")
+
+            val scope = text("scope")
+            val plan = CalendarEditPlanner.plan(facts, scope, changes, TimeZone.getDefault())
+            Log.i(TAG, "Calendar edit plan for event $eventId (scope=$scope): $plan")
+
+            val resolver = context.contentResolver
+            val textValues = ContentValues().apply {
+                changes.title?.let { put(CalendarContract.Events.TITLE, it) }
+                changes.location?.let { put(CalendarContract.Events.EVENT_LOCATION, it) }
+                changes.description?.let { put(CalendarContract.Events.DESCRIPTION, it) }
+            }
+            val length = facts.instanceEnd - facts.instanceBegin
+
+            // The row that was written, the scope to report, and the affected occurrence's new times.
+            // For a whole-series change: the individually edited occurrences that still follow
+            // the series (guest changes reach these), and how many occurrences kept something of
+            // their own instead of taking the series' new value.
+            val editedOccurrenceIds = mutableListOf<Long>()
+            var occurrencesKeptCustom = 0
+            val writtenId: Long
+            val reportedScope: String
+            val newBegin: Long
+            val newEnd: Long
+            when (plan) {
+                is CalendarEditPlanner.Plan.Refuse -> return refuse(plan.error)
+
+                is CalendarEditPlanner.Plan.UpdateEvent -> {
+                    val values = ContentValues(textValues).apply {
+                        if (plan.begin != null && plan.end != null) {
+                            put(CalendarContract.Events.DTSTART, plan.begin)
+                            put(CalendarContract.Events.DTEND, plan.end)
+                        }
+                    }
+                    if (values.size() > 0) {
+                        val rows = resolver.update(
+                            ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, plan.eventId),
+                            values, null, null
+                        )
+                        if (rows == 0) return refuse("The calendar did not accept the change to this event.")
+                    }
+                    writtenId = plan.eventId
+                    reportedScope = if (facts.originalId != null) "occurrence" else "event"
+                    newBegin = plan.begin ?: facts.instanceBegin
+                    newEnd = plan.end ?: facts.instanceEnd
+                }
+
+                is CalendarEditPlanner.Plan.InsertException -> {
+                    // The provider copies the series row (guests included) and applies these
+                    // values on top; ORIGINAL_INSTANCE_TIME names the occurrence being replaced.
+                    // It rejects DTEND here ("Exceptions can't overwrite dtend") and works the
+                    // end out itself from DTSTART + DURATION.
+                    val values = ContentValues(textValues).apply {
+                        put(CalendarContract.Events.ORIGINAL_INSTANCE_TIME, plan.originalInstanceTime)
+                        // Left unset, the provider marks a new exception "tentative".
+                        put(CalendarContract.Events.STATUS, CalendarContract.Events.STATUS_CONFIRMED)
+                        if (plan.begin != null && plan.end != null) {
+                            put(CalendarContract.Events.DTSTART, plan.begin)
+                            put(
+                                CalendarContract.Events.DURATION,
+                                CalendarEditPlanner.durationString(plan.end - plan.begin, facts.allDay)
+                            )
+                        }
+                    }
+                    val exceptionUri = resolver.insert(
+                        ContentUris.withAppendedId(CalendarContract.Events.CONTENT_EXCEPTION_URI, plan.seriesId),
+                        values
+                    ) ?: return refuse("The calendar did not accept the change to this occurrence.")
+                    writtenId = ContentUris.parseId(exceptionUri)
+                    reportedScope = "occurrence"
+                    newBegin = plan.begin ?: facts.instanceBegin
+                    newEnd = plan.end ?: facts.instanceEnd
+                }
+
+                is CalendarEditPlanner.Plan.UpdateSeries -> {
+                    val seriesUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, plan.seriesId)
+                    val values = ContentValues(textValues)
+                    // All-day times are UTC midnights; everything else is on the phone's clock.
+                    val clockZone = if (facts.allDay) TimeZone.getTimeZone("UTC") else TimeZone.getDefault()
+                    // What the series said before this edit, to tell which individually edited
+                    // occurrences still follow it (read before the update below overwrites it).
+                    val textColumns = arrayOf(
+                        CalendarContract.Events.TITLE,
+                        CalendarContract.Events.EVENT_LOCATION,
+                        CalendarContract.Events.DESCRIPTION
+                    )
+                    val oldSeriesText = resolver.query(seriesUri, textColumns, null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) textColumns.indices.map { cursor.getString(it) } else null
+                    } ?: return refuse("The repeating event this occurrence belongs to was not found.")
+                    if (plan.shiftMillis != 0L || plan.newDurationMillis != null) {
+                        // The provider rebuilds a series' occurrences only when DTSTART is in the
+                        // update, and only from the values it is handed: leave RRULE out and the
+                        // series collapses to a single event. So a time change sends the whole
+                        // recurrence definition back, with just the start and length altered.
+                        val recurrenceColumns = arrayOf(
+                            CalendarContract.Events.DTSTART,
+                            CalendarContract.Events.DURATION,
+                            CalendarContract.Events.RRULE,
+                            CalendarContract.Events.RDATE,
+                            CalendarContract.Events.EXRULE,
+                            CalendarContract.Events.EXDATE,
+                            CalendarContract.Events.EVENT_TIMEZONE,
+                            CalendarContract.Events.ALL_DAY
+                        )
+                        val found = resolver.query(seriesUri, recurrenceColumns, null, null, null)?.use { cursor ->
+                            if (!cursor.moveToFirst()) return@use false
+                            values.put(
+                                CalendarContract.Events.DTSTART,
+                                CalendarEditPlanner.shiftWallClock(cursor.getLong(0), plan.shiftMillis, clockZone)
+                            )
+                            // A repeating event stores a duration, never an end time.
+                            values.put(
+                                CalendarContract.Events.DURATION,
+                                plan.newDurationMillis?.let { CalendarEditPlanner.durationString(it, facts.allDay) }
+                                    ?: cursor.getString(1)
+                            )
+                            for (index in 2..6) {
+                                cursor.getString(index)?.let { values.put(recurrenceColumns[index], it) }
+                            }
+                            values.put(CalendarContract.Events.ALL_DAY, cursor.getInt(7))
+                            true
+                        } ?: false
+                        if (!found) return refuse("The repeating event this occurrence belongs to was not found.")
+                    }
+                    if (values.size() > 0) {
+                        val rows = resolver.update(seriesUri, values, null, null)
+                        if (rows == 0) return refuse("The calendar did not accept the change to this series.")
+                    }
+                    // Occurrences that were edited on their own are separate rows, so the update
+                    // above did not reach them. What each one takes depends on how it was edited:
+                    //  - Renamed: it is its own thing now (an offsite, a one-off review), so it
+                    //    takes nothing from the series, neither text nor guests.
+                    //  - Otherwise (only moved, or given its own room or notes): it takes the
+                    //    series' new value for each field it never customised, i.e. where it
+                    //    still has the series' old value, and keeps any value of its own.
+                    // Cancelled occurrences are left alone.
+                    val somethingToPassOn = textValues.size() > 0 ||
+                        changes.addAttendees.isNotEmpty() || changes.removeAttendees.isNotEmpty()
+                    resolver.query(
+                        CalendarContract.Events.CONTENT_URI,
+                        arrayOf(CalendarContract.Events._ID) + textColumns,
+                        "${CalendarContract.Events.ORIGINAL_ID} = ? AND (${CalendarContract.Events.STATUS} IS NULL " +
+                            "OR ${CalendarContract.Events.STATUS} != ${CalendarContract.Events.STATUS_CANCELED})",
+                        arrayOf(plan.seriesId.toString()), null
+                    )?.use { cursor ->
+                        while (cursor.moveToNext()) {
+                            val occurrenceId = cursor.getLong(0)
+                            val renamed = !CalendarEditPlanner.followsSeries(oldSeriesText[0], cursor.getString(1))
+                            if (renamed) {
+                                if (somethingToPassOn) occurrencesKeptCustom++
+                                continue
+                            }
+                            editedOccurrenceIds.add(occurrenceId)
+                            val follow = ContentValues()
+                            var keptOwnValue = false
+                            textColumns.forEachIndexed { index, column ->
+                                if (!textValues.containsKey(column)) return@forEachIndexed
+                                if (CalendarEditPlanner.followsSeries(oldSeriesText[index], cursor.getString(index + 1))) {
+                                    follow.put(column, textValues.getAsString(column))
+                                } else {
+                                    keptOwnValue = true
+                                }
+                            }
+                            if (keptOwnValue) occurrencesKeptCustom++
+                            if (follow.size() > 0) {
+                                resolver.update(
+                                    ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, occurrenceId),
+                                    follow, null, null
+                                )
+                            }
+                        }
+                    }
+                    writtenId = plan.seriesId
+                    reportedScope = "series"
+                    newBegin = CalendarEditPlanner.shiftWallClock(facts.instanceBegin, plan.shiftMillis, clockZone)
+                    newEnd = newBegin + (plan.newDurationMillis ?: length)
+                }
+            }
+
+            // Guests live in their own table, keyed by event row: the row that was written, plus
+            // (for a whole-series change) every occurrence that was edited on its own.
+            val guestTargets = listOf(writtenId) + editedOccurrenceIds
+            val attendeeMatch = "${CalendarContract.Attendees.EVENT_ID} = ? AND " +
+                "${CalendarContract.Attendees.ATTENDEE_EMAIL} = ? COLLATE NOCASE"
+            val attendeesAdded = mutableListOf<String>()
+            for (email in changes.addAttendees) {
+                for (targetId in guestTargets) {
+                    val alreadyInvited = resolver.query(
+                        CalendarContract.Attendees.CONTENT_URI, arrayOf(CalendarContract.Attendees._ID),
+                        attendeeMatch, arrayOf(targetId.toString(), email), null
+                    )?.use { it.count > 0 } ?: false
+                    if (alreadyInvited) continue
+                    val attendeeValues = ContentValues().apply {
+                        put(CalendarContract.Attendees.EVENT_ID, targetId)
+                        put(CalendarContract.Attendees.ATTENDEE_EMAIL, email)
+                        put(CalendarContract.Attendees.ATTENDEE_RELATIONSHIP, CalendarContract.Attendees.RELATIONSHIP_ATTENDEE)
+                        put(CalendarContract.Attendees.ATTENDEE_TYPE, CalendarContract.Attendees.TYPE_REQUIRED)
+                        put(CalendarContract.Attendees.ATTENDEE_STATUS, CalendarContract.Attendees.ATTENDEE_STATUS_INVITED)
+                    }
+                    try {
+                        resolver.insert(CalendarContract.Attendees.CONTENT_URI, attendeeValues)
+                        if (email !in attendeesAdded) attendeesAdded.add(email)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to add attendee $email to event $targetId", e)
+                    }
+                }
+            }
+            val attendeesRemoved = mutableListOf<String>()
+            for (email in changes.removeAttendees) {
+                for (targetId in guestTargets) {
+                    val rows = resolver.delete(
+                        CalendarContract.Attendees.CONTENT_URI, attendeeMatch, arrayOf(targetId.toString(), email)
+                    )
+                    if (rows > 0 && email !in attendeesRemoved) attendeesRemoved.add(email)
+                }
+            }
+
+            // Times in the same form getCalendarEvents prints them, so the model can chain edits.
+            val (startText, endText) = if (facts.allDay) {
+                val utcDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+                utcDate.format(Date(newBegin)) to utcDate.format(Date(maxOf(newBegin, newEnd - 1)))
+            } else {
+                val localTime = SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US)
+                localTime.format(Date(newBegin)) to localTime.format(Date(newEnd))
+            }
+            val message = when (reportedScope) {
+                "series" -> if (occurrencesKeptCustom > 0) {
+                    "Updated the repeating event. $occurrencesKeptCustom occurrence(s) that were changed " +
+                        "individually kept their own value; tell the user."
+                } else "Updated every occurrence of the repeating event"
+                "occurrence" -> "Updated this occurrence only; the rest of the series is unchanged"
+                else -> "Calendar event updated"
+            }
+            Log.i(TAG, "Calendar edit applied: wrote event $writtenId scope=$reportedScope changed=$changed")
+
+            CalendarEditOutcome(
+                result = JSONObject().apply {
+                    put("success", true)
+                    put("message", message)
+                    put("event_id", writtenId)
+                    put("scope", reportedScope)
+                    put("changed", changed)
+                    put("start", startText)
+                    put("end", endText)
+                    if (occurrencesKeptCustom > 0) put("occurrences_kept_custom", occurrencesKeptCustom)
+                    if (attendeesAdded.isNotEmpty()) put("attendees_added", attendeesAdded.joinToString(","))
+                    if (attendeesRemoved.isNotEmpty()) put("attendees_removed", attendeesRemoved.joinToString(","))
+                },
+                show = CalendarShowTarget(
+                    eventUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, writtenId).toString(),
+                    accountName = occurrence.accountName,
+                    accountType = occurrence.accountType,
+                    beginMillis = newBegin,
+                    endMillis = newEnd,
+                )
+            )
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Calendar permission not granted", e)
+            refuse("Calendar permission not granted: ${e.message}")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to edit calendar event", e)
+            refuse("Failed to edit calendar event: ${e.message}")
+        }
+    }
+
     data class CalendarInfo(val calendarId: Long, val accountName: String, val accountType: String)
 
     /**
@@ -1231,7 +1682,15 @@ class DeviceControlTools @Inject constructor(
                 CalendarContract.Instances.DESCRIPTION,
                 CalendarContract.Instances.CALENDAR_DISPLAY_NAME,
                 CalendarContract.Instances.SELF_ATTENDEE_STATUS,
-                CalendarContract.Instances.STATUS
+                CalendarContract.Instances.STATUS,
+                // What an edit needs to target this occurrence and to know if it can.
+                CalendarContract.Instances.EVENT_ID,
+                CalendarContract.Events.RRULE,
+                CalendarContract.Events.RDATE,
+                CalendarContract.Events.ORIGINAL_ID,
+                CalendarContract.Instances.CALENDAR_ACCESS_LEVEL,
+                CalendarContract.Instances.ORGANIZER,
+                CalendarContract.Instances.OWNER_ACCOUNT
             )
 
             val events = JSONArray()
@@ -1251,6 +1710,13 @@ class DeviceControlTools @Inject constructor(
                 val calendarIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.CALENDAR_DISPLAY_NAME)
                 val selfStatusIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.SELF_ATTENDEE_STATUS)
                 val statusIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.STATUS)
+                val eventIdIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.EVENT_ID)
+                val rruleIdx = cursor.getColumnIndexOrThrow(CalendarContract.Events.RRULE)
+                val rdateIdx = cursor.getColumnIndexOrThrow(CalendarContract.Events.RDATE)
+                val originalIdIdx = cursor.getColumnIndexOrThrow(CalendarContract.Events.ORIGINAL_ID)
+                val accessLevelIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.CALENDAR_ACCESS_LEVEL)
+                val organizerIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.ORGANIZER)
+                val ownerAccountIdx = cursor.getColumnIndexOrThrow(CalendarContract.Instances.OWNER_ACCOUNT)
 
                 while (cursor.moveToNext()) {
                     if (cursor.getInt(statusIdx) == CalendarContract.Events.STATUS_CANCELED) continue
@@ -1298,6 +1764,24 @@ class DeviceControlTools @Inject constructor(
                         location?.let { put("location", it) }
                         description?.let { put("description", it.take(300)) }
                         cursor.getString(calendarIdx)?.let { put("calendar", it) }
+                        // event_id + start are what agent_edit_calendar_event takes. The two
+                        // flags are only sent when they matter, to keep results small.
+                        put("event_id", cursor.getLong(eventIdIdx))
+                        val originalId = if (cursor.isNull(originalIdIdx)) null else cursor.getLong(originalIdIdx)
+                        if (CalendarEditPlanner.isRecurring(
+                                cursor.getString(rruleIdx), cursor.getString(rdateIdx), originalId
+                            )
+                        ) {
+                            put("recurring", true)
+                        }
+                        if (!CalendarEditPlanner.isEditable(
+                                cursor.getInt(accessLevelIdx),
+                                cursor.getString(organizerIdx),
+                                cursor.getString(ownerAccountIdx)
+                            )
+                        ) {
+                            put("editable", false)
+                        }
                     })
                 }
             } ?: return JSONObject().apply {
