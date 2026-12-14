@@ -83,10 +83,10 @@ class ToolDeadline(
             // messaging_tools.py (draft tools: 25s when a chat/contact name is given, else 5s)
             "agent_whatsapp_select_chat" to 10_000L,
             "agent_whatsapp_draft_message" to 25_000L,
-            "agent_whatsapp_send_message" to 8_000L,
+            "agent_whatsapp_send_message" to 15_000L,
             "agent_sms_select_chat" to 10_000L,
             "agent_sms_draft_message" to 25_000L,
-            "agent_sms_send_message" to 8_000L,
+            "agent_sms_send_message" to 15_000L,
             "agent_dismiss_draft" to 5_000L,
         )
 
