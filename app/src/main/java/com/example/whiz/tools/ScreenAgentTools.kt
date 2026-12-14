@@ -44,7 +44,8 @@ import javax.inject.Singleton
 class ScreenAgentTools @Inject constructor(
     @ApplicationContext private val context: Context,
     private val apiService: ApiService,
-    private val accessibilityChecker: AccessibilityChecker
+    private val accessibilityChecker: AccessibilityChecker,
+    private val audioFocusManager: com.example.whiz.services.AudioFocusManager
 ) {
     private val TAG = "ScreenAgentTools"
 
@@ -522,6 +523,11 @@ class ScreenAgentTools @Inject constructor(
                 )
             }
 
+            // Whiz holds the loudspeaker as its communication device while listening. A call that
+            // starts under that hold comes up on the speaker for ~0.8s before the system moves it
+            // to the earpiece, and the in-call Speaker button reads "on" meanwhile (bug 2021).
+            audioFocusManager.releaseVoiceRouteForCall()
+
             val clicked = callButton.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             Log.i(TAG, "Call button click result: $clicked")
 
@@ -550,35 +556,152 @@ class ScreenAgentTools @Inject constructor(
     }
 
     /**
-     * Wait for the in-call UI to appear and click the Speaker button via accessibility.
-     * Polls for up to 5 seconds for the Speaker button to become available.
+     * The in-call Speaker button as it reads right now. [on] is null when the button exposes no
+     * checked state, in which case a tap cannot be verified. [fingerprint] is everything that
+     * moves while the in-call screen is still animating in.
+     */
+    private class SpeakerButton(val target: AccessibilityNodeInfo, val on: Boolean?, val fingerprint: String)
+
+    // Measured on a Pixel 8, 2026-12-14: with Whiz holding the speaker route the button read "on"
+    // from ~0.25s to ~1.05s after Call was pressed, then "off" for good; a tap took ~0.43s to show.
+    private val SPEAKER_SETTLE_MS = 1000L
+    private val SPEAKER_ON_HOLD_MS = 300L
+
+    private fun readSpeakerButton(root: AccessibilityNodeInfo): SpeakerButton? {
+        val currentPackage = root.packageName?.toString() ?: ""
+        if (currentPackage != "com.google.android.dialer") {
+            Log.d(TAG, "Speakerphone: not in dialer ($currentPackage)")
+            return null
+        }
+        // Find the Speaker button by content description
+        val speakerNode = findNodeByContentDesc(root, "Speaker") ?: return null
+        // The clickable parent is the checkable view wrapping the Speaker icon
+        val target = findClickableParent(speakerNode) ?: speakerNode
+        val on = when {
+            target.isCheckable -> target.isChecked
+            speakerNode.isCheckable -> speakerNode.isChecked
+            target.isSelected || speakerNode.isSelected -> true
+            else -> null
+        }
+        val bounds = Rect().also { target.getBoundsInScreen(it) }
+        return SpeakerButton(
+            target, on,
+            "on=$on checkable=${target.isCheckable}/${speakerNode.isCheckable} enabled=${target.isEnabled} " +
+                "visible=${target.isVisibleToUser} bounds=$bounds state=${target.stateDescription}"
+        )
+    }
+
+    /**
+     * Turn the speaker on from the dialer's in-call screen and confirm it took.
+     *
+     * The Speaker button is a toggle and appears before the in-call screen has finished loading,
+     * so a tap sent the moment it shows up can be lost (bug 2021: tap reported sent, speaker off).
+     * So: wait for the button to read the same for [SPEAKER_SETTLE_MS], skip the tap when it
+     * already reads on, and after tapping wait for it to read on, tapping once more if it still
+     * reads off. The in-call screen sends content-changed events continuously, so "no events
+     * for a while" never happens there; only the button's own reading is watched. Returns true only when the button reads on, or when it exposes no state to read
+     * and the tap was dispatched.
      */
     private suspend fun enableSpeakerphoneViaAccessibility(
         accessibilityService: WhizAccessibilityService
     ): Boolean {
-        // Wait for the in-call UI to load after placing the call (ceiling 5s, as before)
+        var lastFingerprint: String? = null
+        var sameSinceMs = 0L
+        var seen = false
+        var alreadyOn = false
         var clicked = false
-        val found = waitForScreen(
+
+        val tapOrSkip = { button: SpeakerButton ->
+            if (button.on == true) {
+                alreadyOn = true
+                Log.i(TAG, "Speaker button already on; not tapping (${button.fingerprint})")
+            } else {
+                clicked = button.target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                Log.i(TAG, "Speaker button click result: $clicked (${button.fingerprint})")
+            }
+        }
+
+        val settled = waitForScreen(
             accessibilityService,
-            "dialer in-call Speaker button",
+            "dialer in-call Speaker button to settle",
             ceilingMs = 5000,
             success = { root ->
-                val currentPackage = root.packageName?.toString() ?: ""
-                if (currentPackage != "com.google.android.dialer") {
-                    Log.d(TAG, "Speakerphone: not in dialer ($currentPackage)")
+                val button = readSpeakerButton(root)
+                if (button == null) {
+                    lastFingerprint = null
                     return@waitForScreen false
                 }
-                // Find the Speaker button by content description
-                val speakerNode = findNodeByContentDesc(root, "Speaker") ?: return@waitForScreen false
-                // The clickable parent is the checkable view wrapping the Speaker icon
-                val clickTarget = findClickableParent(speakerNode) ?: speakerNode
-                clicked = clickTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                Log.i(TAG, "Speaker button click result: $clicked")
-                true
+                seen = true
+                val nowMs = android.os.SystemClock.uptimeMillis()
+                if (button.fingerprint != lastFingerprint) {
+                    lastFingerprint = button.fingerprint
+                    sameSinceMs = nowMs
+                }
+                val sameForMs = nowMs - sameSinceMs
+                val ready = button.target.isEnabled && button.target.isVisibleToUser && sameForMs >= SPEAKER_SETTLE_MS
+                Log.d(TAG, "Speaker button: ${button.fingerprint} sameForMs=$sameForMs ready=$ready")
+                if (ready) tapOrSkip(button)
+                ready
             },
         )
-        if (!found) Log.w(TAG, "Failed to find Speaker button after all attempts")
-        return found && clicked
+        if (!settled) {
+            if (!seen) {
+                Log.w(TAG, "Failed to find Speaker button after all attempts")
+                return false
+            }
+            // The button kept changing for the whole wait. Tap what is there.
+            Log.w(TAG, "Speaker button never settled; tapping anyway")
+            val root = accessibilityService.getCurrentRootNode() ?: return false
+            val button = readSpeakerButton(root) ?: return false
+            tapOrSkip(button)
+        }
+        if (alreadyOn) return true
+        if (!clicked) return false
+
+        for (attempt in 1..2) {
+            var last: SpeakerButton? = null
+            var onSinceMs = 0L
+            val verified = waitForScreen(
+                accessibilityService,
+                "Speaker button to read on (tap $attempt)",
+                ceilingMs = 3000,
+                success = { root ->
+                    val button = readSpeakerButton(root)
+                    last = button
+                    val nowMs = android.os.SystemClock.uptimeMillis()
+                    if (button?.on != true) {
+                        onSinceMs = 0L
+                        return@waitForScreen false
+                    }
+                    // On, and still on a moment later: the toggle has stopped moving.
+                    if (onSinceMs == 0L) onSinceMs = nowMs
+                    nowMs - onSinceMs >= SPEAKER_ON_HOLD_MS
+                },
+            )
+            val button = last
+            when {
+                verified || button?.on == true -> {
+                    Log.i(TAG, "Speaker button reads on after tap $attempt (${button?.fingerprint})")
+                    return true
+                }
+                button == null -> {
+                    Log.w(TAG, "Speaker button gone after tap $attempt; cannot confirm speaker")
+                    return false
+                }
+                button.on == null -> {
+                    // No checked state to read: same as before this check existed.
+                    Log.w(TAG, "Speaker button exposes no on/off state; tap unverified (${button.fingerprint})")
+                    return true
+                }
+                attempt == 1 -> {
+                    val reclicked = button.target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    Log.w(TAG, "Speaker button still off after tap 1; tapped again: $reclicked (${button.fingerprint})")
+                    if (!reclicked) return false
+                }
+                else -> Log.w(TAG, "Speaker button still off after tap 2 (${button.fingerprint})")
+            }
+        }
+        return false
     }
 
     private fun findNodeByContentDesc(root: AccessibilityNodeInfo, desc: String): AccessibilityNodeInfo? {

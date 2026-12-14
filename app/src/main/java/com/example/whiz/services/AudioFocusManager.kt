@@ -173,6 +173,12 @@ class AudioFocusManager @Inject constructor(
      */
     private fun routeVoiceToSpeaker() {
         try {
+            // A phone call owns the route. Asking for the speaker now would be ignored during the
+            // call and could leave the next one starting on the speaker.
+            if (audioManager.mode == AudioManager.MODE_IN_CALL) {
+                Log.d(TAG, "Voice route: phone call in progress; not requesting the speaker")
+                return
+            }
             val current = audioManager.communicationDevice
             if (current != null && current.type != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
                 Log.d(TAG, "Voice route: leaving communication device type=${current.type}")
@@ -190,6 +196,12 @@ class AudioFocusManager @Inject constructor(
             Log.w(TAG, "Voice route: failed to route to speaker", e)
         }
     }
+
+    /**
+     * Give up the speaker route before Whiz places a phone call, so the call starts on the
+     * earpiece and the dialer's Speaker button reads its real state from the first frame.
+     */
+    fun releaseVoiceRouteForCall() = clearVoiceRoute()
 
     private fun clearVoiceRoute() {
         try {
