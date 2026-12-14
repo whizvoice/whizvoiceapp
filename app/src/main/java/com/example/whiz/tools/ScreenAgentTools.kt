@@ -309,13 +309,21 @@ class ScreenAgentTools @Inject constructor(
         // plus whether this call had to navigate to it (false when already in the right chat).
         val chatRequested: String? = null,
         val chatNameOnScreen: String? = null,
-        val chatNavigated: Boolean = false
+        val chatNavigated: Boolean = false,
+        // The app the draft was made in, and for generic drafts the chat title read off its top
+        // bar (null when none could be read). Set only when the overlay became visible.
+        val draftedInPackage: String? = null,
+        val draftedInLabel: String? = null,
+        val chatTitle: String? = null,
     )
 
     data class SendResult(
         val success: Boolean,
         val sent: Boolean = false,
         val error: String? = null,
+        // Generic send with a draft record: true when the chat on screen matched the drafted one,
+        // false when no title had been captured to compare. Null when there was no record.
+        val chatVerified: Boolean? = null,
     )
 
     /**
@@ -330,6 +338,9 @@ class ScreenAgentTools @Inject constructor(
         val message: String,
         val previousText: String? = null,
         val onInputNotFound: ((AccessibilityNodeInfo) -> Unit)? = null,
+        // Reads the title of the chat on screen, for the draft record. Only the generic flow
+        // supplies it.
+        val readChatTitle: ((AccessibilityNodeInfo) -> String?)? = null,
     )
 
     /**
@@ -3757,31 +3768,102 @@ class ScreenAgentTools @Inject constructor(
     // ========== Generic Draft/Send Functions ==========
 
     /**
-     * Draft a message in the currently-foreground app's text input. Used when
-     * the user is already inside a chat thread in an app we don't have
-     * specific tooling for (Signal, Messenger, Telegram, Instagram, Discord,
-     * Slack, email compose, etc.). No contact navigation, no app launch — the
-     * user is assumed to be in the conversation already.
+     * Draft a message in an app we don't have specific tooling for (Signal,
+     * Messenger, Telegram, Instagram, Discord, Slack, email compose, etc.).
+     * No contact navigation: the app is assumed to be showing the chat already.
+     *
+     * Which app is decided by [DraftTarget.chooseDraftTarget]: the app named in
+     * [app] (opened first), else for a redraft the app the current draft is in
+     * (brought back to the front, and refused if it now shows another chat),
+     * else the app in front. Never Whiz itself.
      *
      * Same draft pipeline as WhatsApp/SMS via [draftMessageCore]; lookups are
      * generic ([genericFindInput] for the input field, no per-app container
      * lookup so the overlay top sits at the input's top edge).
      */
-    suspend fun draftGenericMessage(message: String, previousText: String? = null): DraftResult {
-        Log.d(TAG, "draftGenericMessage: message='${message.take(60)}...', previousText=$previousText")
+    suspend fun draftGenericMessage(message: String, previousText: String? = null, app: String? = null): DraftResult {
+        Log.d(TAG, "draftGenericMessage: message='${message.take(60)}...', previousText=$previousText, app=$app")
         trackAction("draftGenericMessage: ${message.take(30)}...")
 
         try {
             val accessibilityService = WhizAccessibilityService.getInstance()
                 ?: return DraftResult(success = false, message = message, error = accessibilityUnavailableMessage())
 
-            val currentRoot = accessibilityService.getCurrentRootNode()
-                ?: return DraftResult(success = false, message = message, error = "No foreground app")
-            val targetPackage = currentRoot.packageName?.toString()
-            currentRoot.recycle()
+            val decision = DraftTarget.chooseDraftTarget(
+                namedApp = app,
+                previousText = previousText,
+                record = MessageDraftOverlayService.currentDraftRecord,
+                foregroundPackage = WhizAccessibilityService.getCurrentPackageName(),
+                selfPackage = context.packageName,
+            )
+            Log.d(TAG, "draftGenericMessage: target decision = $decision")
 
-            if (targetPackage.isNullOrEmpty()) {
-                return DraftResult(success = false, message = message, error = "Could not determine foreground package")
+            val targetPackage: String
+            when (decision) {
+                is DraftTargetDecision.Fail ->
+                    return DraftResult(success = false, message = message, error = decision.error)
+
+                is DraftTargetDecision.ForegroundApp -> targetPackage = decision.packageName
+
+                is DraftTargetDecision.NamedApp -> {
+                    val launch = launchApp(decision.appName, enableOverlay = true)
+                    val launchedPackage = launch.packageName
+                    if (!launch.success || launchedPackage == null) {
+                        // launchApp's error already lists the closest installed apps.
+                        return DraftResult(
+                            success = false,
+                            message = message,
+                            error = launch.error ?: "Could not open ${decision.appName}",
+                        )
+                    }
+                    if (isWhizApp(launchedPackage)) {
+                        return DraftResult(success = false, message = message, error = DraftTarget.ERROR_WHIZ_IN_FRONT)
+                    }
+                    if (!waitUntilInFront(launchedPackage)) {
+                        return DraftResult(
+                            success = false,
+                            message = message,
+                            error = "Opened ${appLabelFor(launchedPackage)} but it did not come to the front",
+                        )
+                    }
+                    // A redraft that named the drafted app by some other name than its label
+                    // ("signal messenger") lands here: it is still the same draft, so it still
+                    // must be the same chat.
+                    val record = MessageDraftOverlayService.currentDraftRecord
+                    if (!previousText.isNullOrEmpty() && record != null && record.packageName == launchedPackage) {
+                        val (check, onScreenTitle) = awaitSameChat(accessibilityService, record)
+                        if (check == DraftTarget.ChatCheck.MISMATCH) {
+                            return DraftResult(
+                                success = false,
+                                message = message,
+                                error = DraftTarget.chatMismatchError(record.appLabel, record.chatTitle.orEmpty(), onScreenTitle),
+                            )
+                        }
+                    }
+                    awaitGenericInput(accessibilityService, launchedPackage)
+                    targetPackage = launchedPackage
+                }
+
+                is DraftTargetDecision.DraftedApp -> {
+                    val record = decision.record
+                    if (!bringPackageToFront(record.packageName)) {
+                        return DraftResult(
+                            success = false,
+                            message = message,
+                            error = "Could not bring ${record.appLabel} back to the front",
+                        )
+                    }
+                    val (check, onScreenTitle) = awaitSameChat(accessibilityService, record)
+                    if (check == DraftTarget.ChatCheck.MISMATCH) {
+                        return DraftResult(
+                            success = false,
+                            message = message,
+                            error = DraftTarget.chatMismatchError(record.appLabel, record.chatTitle.orEmpty(), onScreenTitle),
+                        )
+                    }
+                    awaitGenericInput(accessibilityService, record.packageName)
+                    targetPackage = record.packageName
+                }
             }
 
             Log.d(TAG, "draftGenericMessage: targeting package $targetPackage")
@@ -3789,6 +3871,7 @@ class ScreenAgentTools @Inject constructor(
             return draftMessageCore(DraftCoreInput(
                 targetPackage = targetPackage,
                 findInput = { root -> genericFindInput(root) },
+                readChatTitle = { root -> readTopBarTitle(root) },
                 // No per-app container lookup. Core falls back to inputRect.top,
                 // and adaptive sizing covers the keyboard-only case when the
                 // input floats above the keyboard with a visible gap.
@@ -3825,16 +3908,34 @@ class ScreenAgentTools @Inject constructor(
             val draftMessage = MessageDraftOverlayService.currentDraftMessage
                 ?: return SendResult(success = false, error = "No active draft to send")
 
-            val currentRoot = accessibilityService.getCurrentRootNode()
-                ?: return SendResult(success = false, error = "No foreground app")
-            val targetPackage = currentRoot.packageName?.toString()
-            currentRoot.recycle()
+            // Send where the draft was made, not wherever the user is now: they often tap into
+            // Whiz between the draft and the send.
+            val record = MessageDraftOverlayService.currentDraftRecord
+            val targetPackage = DraftTarget.chooseSendPackage(
+                record = record,
+                foregroundPackage = WhizAccessibilityService.getCurrentPackageName(),
+                selfPackage = context.packageName,
+            ) ?: return SendResult(success = false, error = DraftTarget.ERROR_NOTHING_TO_SEND_IN)
 
-            if (targetPackage.isNullOrEmpty()) {
-                return SendResult(success = false, error = "Could not determine foreground package")
+            var chatVerified: Boolean? = null
+            if (record != null) {
+                if (!bringPackageToFront(record.packageName)) {
+                    return SendResult(success = false, error = "Could not bring ${record.appLabel} back to the front")
+                }
+                val (check, onScreenTitle) = awaitSameChat(accessibilityService, record)
+                if (check == DraftTarget.ChatCheck.MISMATCH) {
+                    // Returned before the core runs: nothing is typed and the overlay stays up.
+                    Log.w(TAG, "sendGenericMessage: drafted in '${record.chatTitle}' but ${record.packageName} shows '$onScreenTitle'; not sending")
+                    return SendResult(
+                        success = false,
+                        sent = false,
+                        error = DraftTarget.chatMismatchError(record.appLabel, record.chatTitle.orEmpty(), onScreenTitle),
+                    )
+                }
+                chatVerified = check == DraftTarget.ChatCheck.MATCH
             }
 
-            Log.d(TAG, "sendGenericMessage: targeting $targetPackage, draft length=${draftMessage.length}")
+            Log.d(TAG, "sendGenericMessage: targeting $targetPackage, draft length=${draftMessage.length}, chatVerified=$chatVerified")
 
             return sendDraftedMessageCore(SendCoreInput(
                 targetPackage = targetPackage,
@@ -3850,10 +3951,137 @@ class ScreenAgentTools @Inject constructor(
                     // real send arrow ever rendered during the wait (bug 1333).
                     dumpUIHierarchy(root, "send_button_not_found", "Poll timed out without finding a non-voice send button; text left in input")
                 },
-            ))
+            )).copy(chatVerified = chatVerified)
         } catch (e: Exception) {
             Log.e(TAG, "Error sending generic message", e)
             return SendResult(success = false, error = "Error sending message: ${e.message}")
+        }
+    }
+
+    /** The app's launcher label ("Signal"), or the package name if it cannot be read. */
+    private fun appLabelFor(packageName: String): String = try {
+        val packageManager = context.packageManager
+        packageManager.getApplicationLabel(packageManager.getApplicationInfo(packageName, 0)).toString()
+    } catch (e: Exception) {
+        packageName
+    }
+
+    /**
+     * Poll until [packageName] owns the active window. Capped at 5 s even when the tool has more
+     * time left, so the rest of the draft or send still fits inside the server's wait.
+     */
+    private suspend fun waitUntilInFront(packageName: String): Boolean =
+        waitForCondition(maxWaitMs = minOf(currentToolDeadline()?.remainingMs() ?: 3000L, 5000L)) {
+            WhizAccessibilityService.getCurrentPackageName() == packageName
+        }
+
+    /**
+     * Bring an already-known app back to the front and wait for it. Its launch intent resumes the
+     * app's existing task, normally on the screen it was left on; callers that care which chat is
+     * showing must check afterwards ([awaitSameChat]). Starts the bubble the same way
+     * [launchApp] does, so listening carries on once Whiz leaves the front.
+     */
+    private suspend fun bringPackageToFront(packageName: String): Boolean {
+        if (WhizAccessibilityService.getCurrentPackageName() == packageName) return true
+        val intent = try {
+            context.packageManager.getLaunchIntentForPackage(packageName)
+        } catch (_: Exception) {
+            null
+        }
+        if (intent == null) {
+            Log.w(TAG, "bringPackageToFront: no launch intent for $packageName")
+            return false
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+        // Set the pending flag before launching so VoiceManager doesn't stop listening during the
+        // transition (same order as launchApp).
+        val wantBubble = !isWhizApp(packageName) && hasOverlayPermission()
+        if (wantBubble) BubbleOverlayService.pendingStartTimestamp = System.currentTimeMillis()
+        try {
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "bringPackageToFront: failed to launch $packageName", e)
+            if (wantBubble) BubbleOverlayService.pendingStartTimestamp = 0L
+            return false
+        }
+        if (wantBubble && !startBubbleOverlay()) BubbleOverlayService.pendingStartTimestamp = 0L
+
+        val reached = waitUntilInFront(packageName)
+        Log.d(TAG, "bringPackageToFront: $packageName in front = $reached")
+        return reached
+    }
+
+    /**
+     * Give a just-opened app a moment to show a message input. Returns either way; the draft core
+     * reports a missing input itself.
+     */
+    private suspend fun awaitGenericInput(accessibilityService: WhizAccessibilityService, packageName: String) {
+        waitForCondition(maxWaitMs = 2000, maxIntervalMs = 200) {
+            val root = accessibilityService.getRootNodeForPackage(packageName) ?: return@waitForCondition false
+            val input = if (root.packageName?.toString() == packageName) genericFindInput(root) else null
+            val found = input != null
+            input?.recycle()
+            root.recycle()
+            found
+        }
+    }
+
+    /**
+     * Is [record]'s app showing the chat the draft was made in? The title can lag the app coming
+     * forward, so poll for a match before calling it a mismatch. Returns the verdict and the title
+     * last read off the screen.
+     */
+    private suspend fun awaitSameChat(
+        accessibilityService: WhizAccessibilityService,
+        record: DraftRecord,
+    ): Pair<DraftTarget.ChatCheck, String?> {
+        if (record.chatTitle.isNullOrBlank()) return DraftTarget.ChatCheck.UNVERIFIED to null
+        var onScreenTitle: String? = null
+        var check = DraftTarget.ChatCheck.MISMATCH
+        waitForCondition(maxWaitMs = 1500, maxIntervalMs = 200) {
+            val root = accessibilityService.getRootNodeForPackage(record.packageName)
+            // getRootNodeForPackage falls back to the active window when the package has none.
+            onScreenTitle = root?.takeIf { it.packageName?.toString() == record.packageName }?.let { readTopBarTitle(it) }
+            root?.recycle()
+            check = DraftTarget.checkSameChat(record.chatTitle, onScreenTitle)
+            check == DraftTarget.ChatCheck.MATCH
+        }
+        return check to onScreenTitle
+    }
+
+    /**
+     * The chat title as best we can tell: the first text in the top band of the app's window
+     * (see [DraftTarget.pickTopBarTitle]). Only `text` is read, not content descriptions, so icon
+     * buttons in the top bar are skipped.
+     */
+    private fun readTopBarTitle(root: AccessibilityNodeInfo): String? {
+        val window = Rect().also { root.getBoundsInScreen(it) }
+        val bandBottom = window.top + window.height() / 6
+        val texts = mutableListOf<DraftTarget.TopBarText>()
+
+        fun collect(node: AccessibilityNodeInfo) {
+            val rect = Rect().also { node.getBoundsInScreen(it) }
+            // Children sit inside their parent, so nothing under a node that starts below the
+            // band can be in it.
+            if (rect.top > bandBottom) return
+            val text = node.text?.toString()
+            if (!text.isNullOrBlank() && !node.isEditable && node.isVisibleToUser) {
+                texts.add(DraftTarget.TopBarText(text, rect.top, rect.left, rect.bottom))
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                collect(child)
+                child.recycle()
+            }
+        }
+
+        return try {
+            collect(root)
+            DraftTarget.pickTopBarTitle(texts, window.top, window.height())
+        } catch (e: Exception) {
+            Log.w(TAG, "readTopBarTitle: could not read top bar: ${e.message}")
+            null
         }
     }
 
@@ -9132,6 +9360,8 @@ class ScreenAgentTools @Inject constructor(
 
         Log.d(TAG, "draftMessageCore: pkg=${args.targetPackage}, inputRect=$inputRect, appRect=$appRect, containerTop=$containerTop, keyboardTop=$keyboardTop, overlayBounds=$overlayBounds")
 
+        val chatTitle = args.readChatTitle?.invoke(updatedRoot)
+
         val overlayStarted = MessageDraftOverlayService.show(
             context, overlayBounds, args.message, args.previousText, keyboardTop,
         )
@@ -9149,10 +9379,28 @@ class ScreenAgentTools @Inject constructor(
             MessageDraftOverlayService.overlayVisible
         }
 
+        // Every visible draft replaces the record, WhatsApp and SMS included, so a later send
+        // never goes to an older draft's app. Once show() was called the service may already hold
+        // the new text, so if the overlay then never became visible the old record no longer
+        // describes the stored draft and is dropped. A draft that failed before this point
+        // (no input found) changed nothing and leaves the previous record alone.
+        val record = if (overlayVisible) {
+            DraftRecord(args.targetPackage, appLabelFor(args.targetPackage), chatTitle).also {
+                MessageDraftOverlayService.currentDraftRecord = it
+                Log.d(TAG, "draftMessageCore: draft record = $it")
+            }
+        } else {
+            if (overlayStarted) MessageDraftOverlayService.currentDraftRecord = null
+            null
+        }
+
         return DraftResult(
             success = overlayVisible,
             message = args.message,
             overlayShown = overlayVisible,
+            draftedInPackage = record?.packageName,
+            draftedInLabel = record?.appLabel,
+            chatTitle = record?.chatTitle,
             displayedText = if (overlayVisible) MessageDraftOverlayService.displayedDraftText else null,
             error = when {
                 !overlayStarted -> "Failed to show draft overlay"
@@ -9284,6 +9532,8 @@ class ScreenAgentTools @Inject constructor(
         }
 
         return if (sentConfirmed) {
+            // The draft is gone; nothing is left to send or redraft.
+            MessageDraftOverlayService.clearDraft()
             SendResult(success = true, sent = true)
         } else {
             Log.w(TAG, "sendDraftedMessageCore: clicked send but input still holds the draft; reporting not sent")

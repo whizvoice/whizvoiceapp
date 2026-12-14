@@ -824,8 +824,8 @@ class ToolExecutor @Inject constructor(
                     // Telegram, Instagram, Discord, Slack, Twitter/X compose,
                     // GitHub comments, email compose, Reddit DMs, etc.).
                     listOf(
-                        "agent_draft_message" to "Draft a message in the current app's text input for user review before sending. Use when the user wants to send a message in any messaging app (Signal, Facebook Messenger, Telegram, Instagram, Discord, Slack, etc.) or any other app with a text input.",
-                        "agent_send_message" to "Send the drafted message by tapping the send button in the current app (must draft first). Best-effort; if no send button is found, the drafted text is left in the input for the user to send manually."
+                        "agent_draft_message" to "Draft a message in the current app's text input for user review before sending. Use when the user wants to send a message in any messaging app (Signal, Facebook Messenger, Telegram, Instagram, Discord, Slack, etc.) or any other app with a text input. Navigate to the right chat first; pass app with the app's name to have it opened, or omit app to draft in the app in front.",
+                        "agent_send_message" to "Send the drafted message by tapping the send button in the app and chat the draft was made in, bringing that app back to the front if needed (must draft first). Best-effort; if no send button is found, the drafted text is left in the input for the user to send manually."
                     )
                 }
             }
@@ -938,6 +938,7 @@ class ToolExecutor @Inject constructor(
             val result = screenAgentTools.draftWhatsAppMessage(message, previousText, chatName)
 
             val resultJson = JSONObject().apply {
+                putDraftedIn(result)
                 put("success", result.success)
                 result.message?.let { put("message", it) }
                 result.error?.let { put("error", it) }
@@ -1064,6 +1065,7 @@ class ToolExecutor @Inject constructor(
             val result = screenAgentTools.draftSMSMessage(message, previousText, contactName)
 
             val resultJson = JSONObject().apply {
+                putDraftedIn(result)
                 put("success", result.success)
                 result.message?.let { put("message", it) }
                 result.error?.let { put("error", it) }
@@ -1143,9 +1145,12 @@ class ToolExecutor @Inject constructor(
         try {
             val message = params.getString("message")
             val previousText = if (params.has("previous_text")) params.getString("previous_text") else null
-            Log.d(TAG, "Drafting generic message: message='${message.take(80)}', previousText='$previousText'")
+            // Optional: an app to open and draft in. Without it the draft goes to the app in front
+            // (or, for a redraft, to the app the current draft is in).
+            val app = params.optString("app", "").takeIf { it.isNotBlank() }
+            Log.d(TAG, "Drafting generic message: message='${message.take(80)}', previousText='$previousText', app=$app")
 
-            val result = screenAgentTools.draftGenericMessage(message, previousText)
+            val result = screenAgentTools.draftGenericMessage(message, previousText, app)
 
             val resultJson = JSONObject().apply {
                 put("success", result.success)
@@ -1153,6 +1158,7 @@ class ToolExecutor @Inject constructor(
                 result.error?.let { put("error", it) }
                 put("overlay_shown", result.overlayShown)
                 result.displayedText?.let { put("displayed_text", it) }
+                putDraftedIn(result)
                 // Only claim the draft is displayed when it's actually visible.
                 put("important_note", if (result.overlayShown) {
                     "WAIT FOR USER CONFIRMATION before sending. Do NOT call agent_send_message in this turn. End your turn and wait for the user's next message; only send if that message explicitly confirms they want to send. The draft is now displayed to the user for review."
@@ -1182,6 +1188,19 @@ class ToolExecutor @Inject constructor(
         }
     }
 
+    /**
+     * Where the draft was made: `drafted_in_app` ({package, label}) and, when a chat title could be
+     * read, `chat_title`. Absent when the draft did not become visible.
+     */
+    private fun JSONObject.putDraftedIn(result: ScreenAgentTools.DraftResult) {
+        val draftedInPackage = result.draftedInPackage ?: return
+        put("drafted_in_app", JSONObject().apply {
+            put("package", draftedInPackage)
+            put("label", result.draftedInLabel ?: draftedInPackage)
+        })
+        result.chatTitle?.let { put("chat_title", it) }
+    }
+
     private suspend fun executeSendMessage(requestId: String) {
         try {
             Log.d(TAG, "Sending generic drafted message")
@@ -1192,6 +1211,8 @@ class ToolExecutor @Inject constructor(
                 put("success", result.success)
                 put("sent", result.sent)
                 result.error?.let { put("error", it) }
+                // false = sent in the drafted app, but there was no chat title to check against.
+                result.chatVerified?.let { put("chat_verified", it) }
             }
 
             Log.i(TAG, "[TOOL_RESULT] Generic send message result for requestId=$requestId: ${resultJson.toString(2)}")
@@ -1524,6 +1545,9 @@ class ToolExecutor @Inject constructor(
             if (wasActive) {
                 MessageDraftOverlayService.stop(context)
             }
+            // The draft is discarded: forget its text and its app so a later send has nothing to
+            // send and a later redraft is not pulled back there.
+            MessageDraftOverlayService.clearDraft()
 
             val resultJson = JSONObject().apply {
                 put("success", true)
