@@ -150,38 +150,6 @@ class TTSManager @Inject constructor(
         this.onSpeechStopped = onStopped
     }
     
-    private fun stripMarkdown(text: String): String {
-        var result = text
-        // Code fences: ```...``` → content only
-        result = result.replace(Regex("```[a-zA-Z]*\\n?([\\s\\S]*?)```"), "$1")
-        // Inline code: `code` → code
-        result = result.replace(Regex("`([^`]+)`"), "$1")
-        // Images: ![alt](url) → alt
-        result = result.replace(Regex("!\\[([^\\]]*)\\]\\([^)]*\\)"), "$1")
-        // Links: [text](url) → text
-        result = result.replace(Regex("\\[([^\\]]*)\\]\\([^)]*\\)"), "$1")
-        // Bold/italic: **text**, *text*, __text__, _text_ → text
-        result = result.replace(Regex("\\*\\*(.+?)\\*\\*"), "$1")
-        result = result.replace(Regex("__(.+?)__"), "$1")
-        result = result.replace(Regex("\\*(.+?)\\*"), "$1")
-        result = result.replace(Regex("(?<=\\s|^)_(.+?)_(?=\\s|$)", RegexOption.MULTILINE), "$1")
-        // Strikethrough: ~~text~~ → text
-        result = result.replace(Regex("~~(.+?)~~"), "$1")
-        // Headers: # , ## , etc. → removed
-        result = result.replace(Regex("^#{1,6}\\s+", RegexOption.MULTILINE), "")
-        // Horizontal rules: lines that are just ---, ***, ___ → removed
-        result = result.replace(Regex("^[-*_]{3,}\\s*$", RegexOption.MULTILINE), "")
-        // Blockquotes: > at line start → removed
-        result = result.replace(Regex("^>\\s?", RegexOption.MULTILINE), "")
-        // Unordered list markers: - , * , + at line start → removed
-        result = result.replace(Regex("^\\s*[-*+]\\s+", RegexOption.MULTILINE), "")
-        // Ordered list markers: 1. , 2. at line start → removed
-        result = result.replace(Regex("^\\s*\\d+\\.\\s+", RegexOption.MULTILINE), "")
-        // Clean up extra blank lines
-        result = result.replace(Regex("\n{3,}"), "\n\n")
-        return result.trim()
-    }
-
     fun speak(text: String, utteranceId: String = "default") {
         if (!isInitialized || tts == null) {
             Log.w(TAG, "TTS not initialized or engine null (isInitialized=$isInitialized, tts=${tts != null}), cannot speak")
@@ -189,7 +157,7 @@ class TTSManager @Inject constructor(
             return
         }
 
-        val strippedText = stripMarkdown(text)
+        val strippedText = SpeechTextFormatter.toSpeech(text)
         Log.d(TAG, "Speaking text (${strippedText.take(50)}...) with utteranceId=$utteranceId")
 
         // Send text to bubble overlay if it's running

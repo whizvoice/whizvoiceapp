@@ -227,6 +227,9 @@ dependencies {
 
     // Markdown parsing (CommonMark)
     implementation("org.commonmark:commonmark:0.24.0")
+    // Tables and ~~strikethrough~~, parsed for the spoken form of a reply (SpeechTextFormatter)
+    implementation("org.commonmark:commonmark-ext-gfm-tables:0.24.0")
+    implementation("org.commonmark:commonmark-ext-gfm-strikethrough:0.24.0")
 
     // ONNX Runtime for wake-word detection (mel + embedding + classifier + Silero VAD + CAM++)
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
