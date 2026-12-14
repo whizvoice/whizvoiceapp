@@ -809,6 +809,14 @@ class WhizServerRepository @Inject constructor(
                                 }
                                 messageHandled = true
                             }
+                            // Anything typed that reached here is a control frame, not a reply.
+                            // Left unhandled it would be shown and spoken as raw JSON below.
+                            else {
+                                ServerFrameFilter.typeToDrop(jsonObject)?.let { droppedType ->
+                                    Log.w(TAG, "Dropping unhandled '$droppedType' frame: ${text.take(200)}")
+                                    messageHandled = true
+                                }
+                            }
                         } catch (e: org.json.JSONException) {
                             // Not a JSON object, or JSON parsing failed.
                             Log.d(TAG, "JSON parsing failed for message: ${e.message}. Raw text: ${text.take(200)}")
