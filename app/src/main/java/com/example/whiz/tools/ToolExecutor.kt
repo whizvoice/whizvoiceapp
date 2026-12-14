@@ -1364,6 +1364,39 @@ class ToolExecutor @Inject constructor(
             // Short delay to allow the result to be sent before closing
             delay(100)
 
+            closeAppNow()
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Error executing close app", e)
+            emitResult(
+                ToolExecutionResult.Error(
+                    toolName = "agent_close_app",
+                    requestId = requestId,
+                    error = "Failed to close app: ${e.message}"
+                )
+            )
+        }
+    }
+
+    /**
+     * Close the app without a server request, for a user message that is itself a close
+     * phrase (see [ClosePhraseMatcher]). Runs on this singleton's scope, not the caller's:
+     * finishing the activity cancels the view model's scope partway through the teardown.
+     */
+    fun closeAppLocally() {
+        scope.launch {
+            try {
+                Log.i(TAG, "Closing app locally (close phrase, no server request)")
+                closeAppNow()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error closing app locally", e)
+            }
+        }
+    }
+
+    /** The close teardown shared by agent_close_app and [closeAppLocally]. Ends the process. */
+    private suspend fun closeAppNow() {
+        run {
             // If a Google Maps navigation overlay is visible, expand Maps to fullscreen
             // before tearing down so the user lands in their active navigation.
             val mapsOverlayPresent = try {
@@ -1422,16 +1455,6 @@ class ToolExecutor @Inject constructor(
             // doesn't misreport the resulting SIGNALED exit as a crash (process_death).
             com.example.whiz.WhizApplication.flagIntentionalExit(context)
             android.os.Process.killProcess(android.os.Process.myPid())
-
-        } catch (e: Exception) {
-            Log.e(TAG, "Error executing close app", e)
-            emitResult(
-                ToolExecutionResult.Error(
-                    toolName = "agent_close_app",
-                    requestId = requestId,
-                    error = "Failed to close app: ${e.message}"
-                )
-            )
         }
     }
 
@@ -1909,6 +1932,8 @@ class ToolExecutor @Inject constructor(
                 result.dialedNumber?.let { put("dialed_number", it) }
                 result.error?.let { put("error", it) }
                 if (result.speakerphoneEnabled) put("speakerphone_enabled", true)
+                // Call placed but the Speaker button did not end up on: say so rather than stay silent.
+                else if (result.success && speakerphone) put("speakerphone_enabled", false)
             }
 
             Log.i(TAG, "[TOOL_RESULT] agent_press_call_button result for requestId=$requestId: ${resultJson.toString(2)}")

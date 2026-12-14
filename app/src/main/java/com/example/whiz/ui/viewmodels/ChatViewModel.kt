@@ -1563,7 +1563,17 @@ class ChatViewModel @Inject constructor(
     fun sendUserInput(text: String = _inputText.value) {
         val trimmedText = text.trim()
         if (trimmedText.isBlank()) return
-        
+
+        // A message that is only a close phrase ("that's it", "thanks, that's all") closes the
+        // app here, without asking the server. It is deliberately not saved or sent: a saved
+        // but unsent message would be retried as an orphan when this chat is next opened, and
+        // the LLM would then close the app again.
+        if (com.example.whiz.tools.ClosePhraseMatcher.isClosePhrase(trimmedText)) {
+            Log.i(TAG, "Close phrase '$trimmedText' — closing app locally, not sending")
+            toolExecutor.closeAppLocally()
+            return
+        }
+
         // 🔧 CRITICAL LOGGING: Log what we're about to send
         Log.d(TAG, "📤 SEND_USER_INPUT: Starting send for content='$trimmedText'")
         
