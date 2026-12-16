@@ -89,6 +89,7 @@ class ToolExecutor @Inject constructor(
             "agent_get_ui" to "Works in any app: dump the current on-screen UI to get element_ids. Use this (then agent_click / agent_insert_text) to operate apps that have no dedicated tools, e.g. adding an item to a list in Keep Notes.",
             "agent_click" to "Works in any app: click an element by element_id from agent_get_ui.",
             "agent_insert_text" to "Works in any app: type into a text field by element_id from agent_get_ui.",
+            "agent_scroll" to "Works in any app: scroll the screen (down/up/left/right) to reveal more content; returns a fresh UI dump with element_ids.",
             "agent_press_back" to "Works in any app: press the system back button."
         )
     }
@@ -136,11 +137,13 @@ class ToolExecutor @Inject constructor(
         "agent_close_other_app" to setOf(A, U),
         "agent_click" to setOf(A, U),
         "agent_insert_text" to setOf(A, U),
+        "agent_scroll" to setOf(A, U),
         "agent_peek_app" to setOf(A, U),
         // Unlock only: intent/API based, work without the accessibility service.
         "agent_dial_phone_number" to setOf(U),
         "agent_save_calendar_event" to setOf(U),
         "agent_draft_calendar_event" to setOf(U),
+        "agent_edit_calendar_event" to setOf(U),
         "agent_log_health_data" to setOf(U),
         "agent_open_health_app_settings" to setOf(U),
         "agent_delete_alarm" to setOf(U),
@@ -152,8 +155,39 @@ class ToolExecutor @Inject constructor(
     private val _toolResults = MutableSharedFlow<ToolExecutionResult>()
     val toolResults: SharedFlow<ToolExecutionResult> = _toolResults.asSharedFlow()
 
-    // Dedup guard: prevents the same requestId from being executed concurrently
-    private val inFlightRequestIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /**
+     * Single exit for every tool result. A screen agent tool that reports `success: false` gets a
+     * `stuck` block (see [StuckReport]) with the live interactable element list, read with
+     * [ScreenAgentTools.getUi] so the `[n]` ids are valid for agent_click without another
+     * agent_get_ui round trip. Building the block must never cost the result itself: any failure
+     * is logged and the original result is emitted unchanged.
+     */
+    private suspend fun emitResult(result: ToolExecutionResult) {
+        var toEmit = result
+        if (result is ToolExecutionResult.Success &&
+            StuckReport.shouldAttach(result.toolName, result.result, requires(result.toolName, Requirement.ACCESSIBILITY))
+        ) {
+            try {
+                val ui = runCatching { screenAgentTools.getUi("interactable") }.getOrNull()
+                val screen = ui?.takeIf { it.success }?.dump?.takeIf { it.isNotBlank() }
+                val foreground = runCatching { WhizAccessibilityService.getCurrentPackageName() }.getOrNull()
+                StuckReport.attach(result.toolName, result.result, screen, foreground, selfPackage = context.packageName)
+                Log.i(TAG, "[STUCK] attached screen (${screen?.length ?: 0} chars, foreground=$foreground) to ${result.toolName}")
+            } catch (e: Exception) {
+                Log.w(TAG, "[STUCK] could not build stuck block for ${result.toolName}: ${e.message}")
+                toEmit = result
+            }
+        }
+        when (toEmit) {
+            is ToolExecutionResult.Success -> requestGuard.remember(toEmit.requestId, toEmit)
+            is ToolExecutionResult.Error -> requestGuard.remember(toEmit.requestId, toEmit)
+            is ToolExecutionResult.Status -> Unit // not an outcome
+        }
+        _toolResults.emit(toEmit)
+    }
+
+    // Dedup guard: each requestId runs once, however many copies of the command arrive
+    private val requestGuard = ToolRequestGuard()
 
     private val _activeToolCount = MutableStateFlow(0)
     val activeToolCount: StateFlow<Int> = _activeToolCount.asStateFlow()
@@ -213,7 +247,7 @@ class ToolExecutor @Inject constructor(
                     abandonAccessibilityWait()
                     break
                 }
-                _toolResults.emit(ToolExecutionResult.Status(
+                emitResult(ToolExecutionResult.Status(
                     toolName = toolName,
                     requestId = requestId,
                     status = "waiting_for_accessibility",
@@ -267,7 +301,7 @@ class ToolExecutor @Inject constructor(
      * Uses cancelChildren() instead of cancel() to keep the scope alive for future use.
      */
     fun cancelAllInFlight() {
-        val count = inFlightRequestIds.size
+        val count = requestGuard.runningCount
         Log.d(TAG, "Cancelling all in-flight tool executions (count: $count)")
         // Clear any parked unlock-wait first so screen-on/retry no-op and the flag resets
         // deterministically. The cancelled coroutine's invokeOnCancellation also restores the
@@ -279,8 +313,9 @@ class ToolExecutor @Inject constructor(
         pendingAccessibilityCont = null
         awaitingAccessibilityToolName = null
         _isAwaitingAccessibility.value = false
+        // Before the coroutines are cancelled, so none of them can release its id first.
+        requestGuard.cancelAll()
         supervisorJob.cancelChildren()
-        inFlightRequestIds.clear()
         _activeToolCount.value = 0
         Log.d(TAG, "Cancelled $count in-flight tool execution(s)")
     }
@@ -347,7 +382,7 @@ class ToolExecutor @Inject constructor(
                     abandonUnlockWait()
                     break
                 }
-                _toolResults.emit(ToolExecutionResult.Status(
+                emitResult(ToolExecutionResult.Status(
                     toolName = toolName,
                     requestId = requestId,
                     status = "waiting_for_unlock",
@@ -394,27 +429,40 @@ class ToolExecutor @Inject constructor(
         voiceManager: com.example.whiz.ui.viewmodels.VoiceManager? = null,
         chatViewModel: com.example.whiz.ui.viewmodels.ChatViewModel? = null
     ) {
-        scope.launch {
+        // The server's budget_ms for this request rides in the coroutine context as a
+        // ToolDeadline, so every wait inside the tool can bound itself by what is left.
+        val deadline = ToolDeadline.fromRequest(toolRequest)
+        scope.launch(deadline) {
+            // Set once this coroutine owns the request; a skipped copy must not release it.
+            var claimedRequestId: String? = null
             try {
                 Log.i(TAG, "🎯 TOOL EXECUTOR: Starting execution")
                 Log.i(TAG, "🎯 Full request: ${toolRequest.toString(2)}")
 
                 val toolName = toolRequest.getString("tool")
                 val requestId = toolRequest.getString("request_id")
+                Log.i(TAG, "⏱ $toolName budget ${deadline.budgetMs}ms from ${deadline.budgetSource} " +
+                    "(deadline reserve ${ToolDeadline.RESERVE_MS}ms, ${deadline.remainingMs()}ms remaining)")
                 val params = if (toolRequest.has("params")) {
                     toolRequest.getJSONObject("params")
                 } else {
                     JSONObject()
                 }
 
-                // Dedup guard: skip if this requestId is already in flight
-                if (!inFlightRequestIds.add(requestId)) {
-                    Log.w(TAG, "🚫 DEDUP: requestId $requestId already in flight, skipping duplicate execution of $toolName")
-                    return@launch
+                // Dedup guard: a second copy of a command (re-sent after a reconnect) never runs
+                when (val claim = requestGuard.claim(requestId, toolName)) {
+                    ToolRequestGuard.Claim.AlreadyRunning -> {
+                        Log.w(TAG, "🚫 DEDUP: requestId $requestId already in flight, skipping duplicate execution of $toolName")
+                        return@launch
+                    }
+                    is ToolRequestGuard.Claim.AlreadyFinished -> {
+                        Log.w(TAG, "♻️ REPLAY: requestId $requestId already finished, re-emitting saved result of $toolName")
+                        _toolResults.emit(claim.result)
+                        return@launch
+                    }
+                    ToolRequestGuard.Claim.Run -> claimedRequestId = requestId
                 }
-                _activeToolCount.value = inFlightRequestIds.size
-
-                try {
+                _activeToolCount.value = requestGuard.runningCount
 
                 Log.i(TAG, "🎯 Executing tool: $toolName with requestId: $requestId")
                 Log.i(TAG, "🎯 Tool params: ${params.toString(2)}")
@@ -426,7 +474,7 @@ class ToolExecutor @Inject constructor(
                     if (accessibilityChecker.isServiceEnabled()) {
                         WhizAccessibilityService.reportReconnectNeeded()
                     }
-                    _toolResults.emit(ToolExecutionResult.Status(
+                    emitResult(ToolExecutionResult.Status(
                         toolName = toolName,
                         requestId = requestId,
                         status = "waiting_for_accessibility",
@@ -435,7 +483,7 @@ class ToolExecutor @Inject constructor(
                     val connected = awaitAccessibility(toolName, requestId)
                     if (!connected) {
                         Log.i(TAG, "♿ Accessibility wait abandoned for tool $toolName — emitting error result")
-                        _toolResults.emit(ToolExecutionResult.Error(
+                        emitResult(ToolExecutionResult.Error(
                             toolName = toolName,
                             requestId = requestId,
                             error = "Accessibility service was not enabled in time. " + waitingMessage.replace("Waiting for the user to", "The user needs to")
@@ -443,12 +491,14 @@ class ToolExecutor @Inject constructor(
                         return@launch
                     }
                     // State changed: parked → running (see the unlock gate for why).
-                    _toolResults.emit(ToolExecutionResult.Status(
+                    emitResult(ToolExecutionResult.Status(
                         toolName = toolName,
                         requestId = requestId,
                         status = "running",
                         message = "Accessibility service connected. Running the tool now."
                     ))
+                    // The server grants a fresh 30s on "running"; keep the device deadline in step.
+                    deadline.restart(ToolDeadline.RUNNING_EXTENSION_MS)
                     // Let the freshly bound service settle before the tool uses it.
                     delay(300)
                 }
@@ -460,7 +510,7 @@ class ToolExecutor @Inject constructor(
                     val unlockCallback = MainActivity.requestUnlockCallback
                     if (unlockCallback == null) {
                         Log.e(TAG, "🔒 No unlock callback available - MainActivity may not be active")
-                        _toolResults.emit(ToolExecutionResult.Error(
+                        emitResult(ToolExecutionResult.Error(
                             toolName = toolName,
                             requestId = requestId,
                             error = "Phone is locked and cannot show unlock prompt. Please unlock your phone and try again."
@@ -470,7 +520,7 @@ class ToolExecutor @Inject constructor(
 
                     // Notify the server immediately so it extends its (short) tool deadline before
                     // it lapses. awaitUnlock re-sends this every ~50s while parked.
-                    _toolResults.emit(ToolExecutionResult.Status(
+                    emitResult(ToolExecutionResult.Status(
                         toolName = toolName,
                         requestId = requestId,
                         status = "waiting_for_unlock",
@@ -483,7 +533,7 @@ class ToolExecutor @Inject constructor(
                     val unlocked = awaitUnlock(toolName, requestId, unlockCallback)
                     if (!unlocked) {
                         Log.i(TAG, "🔒 Unlock wait abandoned for tool $toolName — emitting timeout result")
-                        _toolResults.emit(ToolExecutionResult.Error(
+                        emitResult(ToolExecutionResult.Error(
                             toolName = toolName,
                             requestId = requestId,
                             error = "Phone stayed locked — timed out. Please unlock your phone and try again."
@@ -494,12 +544,14 @@ class ToolExecutor @Inject constructor(
                     // State changed: parked → running. Tell the server so the placeholder the model
                     // sees stops saying "waiting for unlock" (it answers mid-tool interjections from
                     // that text), and so the tool gets a fresh deadline for its own work.
-                    _toolResults.emit(ToolExecutionResult.Status(
+                    emitResult(ToolExecutionResult.Status(
                         toolName = toolName,
                         requestId = requestId,
                         status = "running",
                         message = "Phone unlocked. Running the tool now."
                     ))
+                    // The server grants a fresh 30s on "running"; keep the device deadline in step.
+                    deadline.restart(ToolDeadline.RUNNING_EXTENSION_MS)
 
                     // Small delay after unlock to let the system settle
                     delay(500)
@@ -620,6 +672,12 @@ class ToolExecutor @Inject constructor(
                     "agent_save_calendar_event" -> {
                         executeSaveCalendarEvent(requestId, params)
                     }
+                    "agent_edit_calendar_event" -> {
+                        executeEditCalendarEvent(requestId, params)
+                    }
+                    "agent_get_calendar_events" -> {
+                        executeGetCalendarEvents(requestId, params)
+                    }
                     "agent_dial_phone_number" -> {
                         executeDeviceControlTool(toolName, requestId, params) { deviceControlTools.dialPhoneNumber(it) }
                     }
@@ -636,7 +694,7 @@ class ToolExecutor @Inject constructor(
                             val permCallback = MainActivity.requestContactsPermissionCallback
                             if (permCallback != null) {
                                 Log.i(TAG, "📇 READ_CONTACTS not granted - showing permission dialog")
-                                _toolResults.emit(ToolExecutionResult.Status(
+                                emitResult(ToolExecutionResult.Status(
                                     toolName = toolName,
                                     requestId = requestId,
                                     status = "waiting_for_contacts_permission",
@@ -689,9 +747,12 @@ class ToolExecutor @Inject constructor(
                     "agent_insert_text" -> {
                         executeInsertText(requestId, params)
                     }
+                    "agent_scroll" -> {
+                        executeScroll(requestId, params)
+                    }
                     else -> {
                         Log.w(TAG, "Unknown tool: $toolName")
-                        _toolResults.emit(
+                        emitResult(
                             ToolExecutionResult.Error(
                                 toolName = toolName,
                                 requestId = requestId,
@@ -699,11 +760,6 @@ class ToolExecutor @Inject constructor(
                             )
                         )
                     }
-                }
-
-                } finally {
-                    inFlightRequestIds.remove(requestId)
-                    _activeToolCount.value = inFlightRequestIds.size
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error parsing tool request", e)
@@ -718,10 +774,7 @@ class ToolExecutor @Inject constructor(
                     } else {
                         "unknown"
                     }
-                    inFlightRequestIds.remove(requestId)
-                    _activeToolCount.value = inFlightRequestIds.size
-
-                    _toolResults.emit(
+                    emitResult(
                         ToolExecutionResult.Error(
                             toolName = toolName,
                             requestId = requestId,
@@ -730,6 +783,12 @@ class ToolExecutor @Inject constructor(
                     )
                 } catch (emitError: Exception) {
                     Log.e(TAG, "Error emitting tool error result", emitError)
+                }
+            } finally {
+                // After the result is remembered (emitResult), on the error path too
+                claimedRequestId?.let {
+                    requestGuard.release(it)
+                    _activeToolCount.value = requestGuard.runningCount
                 }
             }
         }
@@ -777,8 +836,8 @@ class ToolExecutor @Inject constructor(
                     // Telegram, Instagram, Discord, Slack, Twitter/X compose,
                     // GitHub comments, email compose, Reddit DMs, etc.).
                     listOf(
-                        "agent_draft_message" to "Draft a message in the current app's text input for user review before sending. Use when the user wants to send a message in any messaging app (Signal, Facebook Messenger, Telegram, Instagram, Discord, Slack, etc.) or any other app with a text input.",
-                        "agent_send_message" to "Send the drafted message by tapping the send button in the current app (must draft first). Best-effort; if no send button is found, the drafted text is left in the input for the user to send manually."
+                        "agent_draft_message" to "Draft a message in the current app's text input for user review before sending. Use when the user wants to send a message in any messaging app (Signal, Facebook Messenger, Telegram, Instagram, Discord, Slack, etc.) or any other app with a text input. Navigate to the right chat first; pass app with the app's name to have it opened, or omit app to draft in the app in front.",
+                        "agent_send_message" to "Send the drafted message by tapping the send button in the app and chat the draft was made in, bringing that app back to the front if needed (must draft first). Best-effort; if no send button is found, the drafted text is left in the input for the user to send manually."
                     )
                 }
             }
@@ -819,7 +878,7 @@ class ToolExecutor @Inject constructor(
             Log.i(TAG, "📤 [TOOL_RESULT] About to emit tool result for requestId=$requestId")
             Log.i(TAG, "📤 [TOOL_RESULT] Result JSON: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_launch_app",
                     requestId = requestId,
@@ -831,7 +890,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing app launcher", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_launch_app",
                     requestId = requestId,
@@ -853,12 +912,13 @@ class ToolExecutor @Inject constructor(
                 put("success", result.success)
                 put("action", result.action)
                 result.chatName?.let { put("chat_name", it) }
+                result.chatNameOnScreen?.let { put("chat_name_on_screen", it) }
                 result.error?.let { put("error", it) }
             }
             
             Log.i(TAG, "[TOOL_RESULT] WhatsApp select chat result for requestId=$requestId: ${resultJson.toString(2)}")
             
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_whatsapp_select_chat",
                     requestId = requestId,
@@ -868,7 +928,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing WhatsApp select chat", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_whatsapp_select_chat",
                     requestId = requestId,
@@ -890,11 +950,15 @@ class ToolExecutor @Inject constructor(
             val result = screenAgentTools.draftWhatsAppMessage(message, previousText, chatName)
 
             val resultJson = JSONObject().apply {
+                putDraftedIn(result)
                 put("success", result.success)
                 result.message?.let { put("message", it) }
                 result.error?.let { put("error", it) }
                 put("overlay_shown", result.overlayShown)
                 result.displayedText?.let { put("displayed_text", it) }
+                result.chatRequested?.let { put("chat_requested", it) }
+                result.chatNameOnScreen?.let { put("chat_name_on_screen", it) }
+                put("chat_navigated", result.chatNavigated)
                 // Only claim the draft is displayed when it's actually visible.
                 put("important_note", if (result.overlayShown) {
                     "WAIT FOR USER CONFIRMATION before sending. Do NOT call agent_send_message in this turn. End your turn and wait for the user's next message; only send if that message explicitly confirms they want to send. The draft is now displayed to the user for review."
@@ -905,7 +969,7 @@ class ToolExecutor @Inject constructor(
             
             Log.i(TAG, "[TOOL_RESULT] WhatsApp draft message result for requestId=$requestId: ${resultJson.toString(2)}")
             
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_whatsapp_draft_message",
                     requestId = requestId,
@@ -915,7 +979,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing WhatsApp draft message", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_whatsapp_draft_message",
                     requestId = requestId,
@@ -941,7 +1005,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] WhatsApp send message result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_whatsapp_send_message",
                     requestId = requestId,
@@ -951,7 +1015,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing WhatsApp send message", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_whatsapp_send_message",
                     requestId = requestId,
@@ -974,12 +1038,13 @@ class ToolExecutor @Inject constructor(
                 put("success", result.success)
                 put("action", result.action)
                 result.contactName?.let { put("contact_name", it) }
+                result.chatNameOnScreen?.let { put("chat_name_on_screen", it) }
                 result.error?.let { put("error", it) }
             }
 
             Log.i(TAG, "[TOOL_RESULT] SMS select chat result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_sms_select_chat",
                     requestId = requestId,
@@ -989,7 +1054,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing SMS select chat", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_sms_select_chat",
                     requestId = requestId,
@@ -1012,11 +1077,15 @@ class ToolExecutor @Inject constructor(
             val result = screenAgentTools.draftSMSMessage(message, previousText, contactName)
 
             val resultJson = JSONObject().apply {
+                putDraftedIn(result)
                 put("success", result.success)
                 result.message?.let { put("message", it) }
                 result.error?.let { put("error", it) }
                 put("overlay_shown", result.overlayShown)
                 result.displayedText?.let { put("displayed_text", it) }
+                result.chatRequested?.let { put("chat_requested", it) }
+                result.chatNameOnScreen?.let { put("chat_name_on_screen", it) }
+                put("chat_navigated", result.chatNavigated)
                 // Only claim the draft is displayed when it's actually visible.
                 put("important_note", if (result.overlayShown) {
                     "WAIT FOR USER CONFIRMATION before sending. Do NOT call agent_send_message in this turn. End your turn and wait for the user's next message; only send if that message explicitly confirms they want to send. The draft is now displayed to the user for review."
@@ -1027,7 +1096,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] SMS draft message result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_sms_draft_message",
                     requestId = requestId,
@@ -1037,7 +1106,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing SMS draft message", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_sms_draft_message",
                     requestId = requestId,
@@ -1062,7 +1131,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] SMS send message result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_sms_send_message",
                     requestId = requestId,
@@ -1072,7 +1141,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing SMS send message", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_sms_send_message",
                     requestId = requestId,
@@ -1088,9 +1157,12 @@ class ToolExecutor @Inject constructor(
         try {
             val message = params.getString("message")
             val previousText = if (params.has("previous_text")) params.getString("previous_text") else null
-            Log.d(TAG, "Drafting generic message: message='${message.take(80)}', previousText='$previousText'")
+            // Optional: an app to open and draft in. Without it the draft goes to the app in front
+            // (or, for a redraft, to the app the current draft is in).
+            val app = params.optString("app", "").takeIf { it.isNotBlank() }
+            Log.d(TAG, "Drafting generic message: message='${message.take(80)}', previousText='$previousText', app=$app")
 
-            val result = screenAgentTools.draftGenericMessage(message, previousText)
+            val result = screenAgentTools.draftGenericMessage(message, previousText, app)
 
             val resultJson = JSONObject().apply {
                 put("success", result.success)
@@ -1098,6 +1170,7 @@ class ToolExecutor @Inject constructor(
                 result.error?.let { put("error", it) }
                 put("overlay_shown", result.overlayShown)
                 result.displayedText?.let { put("displayed_text", it) }
+                putDraftedIn(result)
                 // Only claim the draft is displayed when it's actually visible.
                 put("important_note", if (result.overlayShown) {
                     "WAIT FOR USER CONFIRMATION before sending. Do NOT call agent_send_message in this turn. End your turn and wait for the user's next message; only send if that message explicitly confirms they want to send. The draft is now displayed to the user for review."
@@ -1108,7 +1181,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] Generic draft message result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_draft_message",
                     requestId = requestId,
@@ -1117,7 +1190,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing generic draft message", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_draft_message",
                     requestId = requestId,
@@ -1125,6 +1198,19 @@ class ToolExecutor @Inject constructor(
                 )
             )
         }
+    }
+
+    /**
+     * Where the draft was made: `drafted_in_app` ({package, label}) and, when a chat title could be
+     * read, `chat_title`. Absent when the draft did not become visible.
+     */
+    private fun JSONObject.putDraftedIn(result: ScreenAgentTools.DraftResult) {
+        val draftedInPackage = result.draftedInPackage ?: return
+        put("drafted_in_app", JSONObject().apply {
+            put("package", draftedInPackage)
+            put("label", result.draftedInLabel ?: draftedInPackage)
+        })
+        result.chatTitle?.let { put("chat_title", it) }
     }
 
     private suspend fun executeSendMessage(requestId: String) {
@@ -1137,11 +1223,13 @@ class ToolExecutor @Inject constructor(
                 put("success", result.success)
                 put("sent", result.sent)
                 result.error?.let { put("error", it) }
+                // false = sent in the drafted app, but there was no chat title to check against.
+                result.chatVerified?.let { put("chat_verified", it) }
             }
 
             Log.i(TAG, "[TOOL_RESULT] Generic send message result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_send_message",
                     requestId = requestId,
@@ -1150,7 +1238,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing generic send message", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_send_message",
                     requestId = requestId,
@@ -1167,7 +1255,7 @@ class ToolExecutor @Inject constructor(
         try {
             if (voiceManager == null) {
                 Log.e(TAG, "VoiceManager not provided for disable_continuous_listening")
-                _toolResults.emit(
+                emitResult(
                     ToolExecutionResult.Error(
                         toolName = "agent_disable_continuous_listening",
                         requestId = requestId,
@@ -1198,7 +1286,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] Disable continuous listening result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_disable_continuous_listening",
                     requestId = requestId,
@@ -1208,7 +1296,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error disabling continuous listening", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_disable_continuous_listening",
                     requestId = requestId,
@@ -1226,7 +1314,7 @@ class ToolExecutor @Inject constructor(
         try {
             if (chatViewModel == null) {
                 Log.e(TAG, "ChatViewModel not provided for set_tts_enabled")
-                _toolResults.emit(
+                emitResult(
                     ToolExecutionResult.Error(
                         toolName = "agent_set_tts_enabled",
                         requestId = requestId,
@@ -1267,7 +1355,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] Set TTS enabled result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_set_tts_enabled",
                     requestId = requestId,
@@ -1277,7 +1365,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error setting TTS enabled", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_set_tts_enabled",
                     requestId = requestId,
@@ -1298,7 +1386,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] Close app result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_close_app",
                     requestId = requestId,
@@ -1309,6 +1397,39 @@ class ToolExecutor @Inject constructor(
             // Short delay to allow the result to be sent before closing
             delay(100)
 
+            closeAppNow()
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Error executing close app", e)
+            emitResult(
+                ToolExecutionResult.Error(
+                    toolName = "agent_close_app",
+                    requestId = requestId,
+                    error = "Failed to close app: ${e.message}"
+                )
+            )
+        }
+    }
+
+    /**
+     * Close the app without a server request, for a user message that is itself a close
+     * phrase (see [ClosePhraseMatcher]). Runs on this singleton's scope, not the caller's:
+     * finishing the activity cancels the view model's scope partway through the teardown.
+     */
+    fun closeAppLocally() {
+        scope.launch {
+            try {
+                Log.i(TAG, "Closing app locally (close phrase, no server request)")
+                closeAppNow()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error closing app locally", e)
+            }
+        }
+    }
+
+    /** The close teardown shared by agent_close_app and [closeAppLocally]. Ends the process. */
+    private suspend fun closeAppNow() {
+        run {
             // If a Google Maps navigation overlay is visible, expand Maps to fullscreen
             // before tearing down so the user lands in their active navigation.
             val mapsOverlayPresent = try {
@@ -1356,7 +1477,7 @@ class ToolExecutor @Inject constructor(
 
             // Stop bubble overlay service if active
             Log.i(TAG, "Stopping BubbleOverlayService")
-            BubbleOverlayService.stop(context)
+            BubbleOverlayService.stop(context, cancelInFlightTools = false)
 
             // Short delay to allow service to stop cleanly
             delay(50)
@@ -1367,16 +1488,6 @@ class ToolExecutor @Inject constructor(
             // doesn't misreport the resulting SIGNALED exit as a crash (process_death).
             com.example.whiz.WhizApplication.flagIntentionalExit(context)
             android.os.Process.killProcess(android.os.Process.myPid())
-
-        } catch (e: Exception) {
-            Log.e(TAG, "Error executing close app", e)
-            _toolResults.emit(
-                ToolExecutionResult.Error(
-                    toolName = "agent_close_app",
-                    requestId = requestId,
-                    error = "Failed to close app: ${e.message}"
-                )
-            )
         }
     }
 
@@ -1392,7 +1503,7 @@ class ToolExecutor @Inject constructor(
                     put("success", true)
                     put("message", "App is already in foreground")
                 }
-                _toolResults.emit(
+                emitResult(
                     ToolExecutionResult.Success(
                         toolName = "agent_open_app",
                         requestId = requestId,
@@ -1410,7 +1521,7 @@ class ToolExecutor @Inject constructor(
             }
             context.startActivity(intent)
 
-            BubbleOverlayService.stop(context)
+            BubbleOverlayService.stop(context, cancelInFlightTools = false)
 
             val resultJson = JSONObject().apply {
                 put("success", true)
@@ -1419,7 +1530,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] Open app result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_open_app",
                     requestId = requestId,
@@ -1428,7 +1539,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing open app", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_open_app",
                     requestId = requestId,
@@ -1446,6 +1557,9 @@ class ToolExecutor @Inject constructor(
             if (wasActive) {
                 MessageDraftOverlayService.stop(context)
             }
+            // The draft is discarded: forget its text and its app so a later send has nothing to
+            // send and a later redraft is not pulled back there.
+            MessageDraftOverlayService.clearDraft()
 
             val resultJson = JSONObject().apply {
                 put("success", true)
@@ -1454,7 +1568,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] Dismiss draft result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_dismiss_draft",
                     requestId = requestId,
@@ -1463,7 +1577,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error dismissing draft overlay", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_dismiss_draft",
                     requestId = requestId,
@@ -1499,7 +1613,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] Music play result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_play_youtube_music",
                     requestId = requestId,
@@ -1509,7 +1623,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing music play", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_play_youtube_music",
                     requestId = requestId,
@@ -1535,12 +1649,15 @@ class ToolExecutor @Inject constructor(
                 put("action", result.action)
                 put("music_app_used", "youtube_music")
                 result.query?.let { put("query", it) }
+                // The row whose Action menu was used, so the model reports what was actually queued.
+                result.nowPlaying?.let { put("queued_title", it) }
+                result.nowPlayingArtist?.let { put("queued_artist", it) }
                 result.error?.let { put("error", it) }
             }
 
             Log.i(TAG, "[TOOL_RESULT] Music queue result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_queue_youtube_music",
                     requestId = requestId,
@@ -1550,7 +1667,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing music queue", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_queue_youtube_music",
                     requestId = requestId,
@@ -1577,7 +1694,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] YouTube Music pause result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_pause_youtube_music",
                     requestId = requestId,
@@ -1587,7 +1704,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing YouTube Music pause", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_pause_youtube_music",
                     requestId = requestId,
@@ -1615,7 +1732,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] Google Maps search result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_search_google_maps_location",
                     requestId = requestId,
@@ -1625,7 +1742,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing Google Maps search", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_search_google_maps_location",
                     requestId = requestId,
@@ -1653,7 +1770,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] Google Maps phrase search result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_search_google_maps_phrase",
                     requestId = requestId,
@@ -1663,7 +1780,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing Google Maps phrase search", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_search_google_maps_phrase",
                     requestId = requestId,
@@ -1675,7 +1792,10 @@ class ToolExecutor @Inject constructor(
 
     private suspend fun executeGetGoogleMapsDirections(requestId: String, params: JSONObject) {
         try {
-            val mode = if (params.has("mode")) params.getString("mode") else null
+            // The server sends `"mode": null` when the user did not name one. getString() turns a JSON
+            // null into the string "null", which then matched no mode and hit the "Unknown mode" path
+            // instead of the no-mode path (the Start-button failures behind bugs 1581/1632/1672).
+            val mode = if (params.has("mode") && !params.isNull("mode")) params.getString("mode").takeIf { it.isNotBlank() && it != "null" } else null
             val search = if (params.has("search")) params.getString("search") else null
             val position = if (params.has("position")) params.getInt("position") else null
             val fragment = if (params.has("fragment")) params.getString("fragment") else null
@@ -1695,7 +1815,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] Google Maps directions result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_get_google_maps_directions",
                     requestId = requestId,
@@ -1705,7 +1825,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing Google Maps directions", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_get_google_maps_directions",
                     requestId = requestId,
@@ -1731,7 +1851,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] Google Maps recenter result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_recenter_google_maps",
                     requestId = requestId,
@@ -1741,7 +1861,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing Google Maps recenter", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_recenter_google_maps",
                     requestId = requestId,
@@ -1767,7 +1887,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] Google Maps fullscreen result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_fullscreen_google_maps",
                     requestId = requestId,
@@ -1777,7 +1897,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing Google Maps fullscreen", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_fullscreen_google_maps",
                     requestId = requestId,
@@ -1812,7 +1932,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] Select location result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_select_location_from_list",
                     requestId = requestId,
@@ -1822,7 +1942,7 @@ class ToolExecutor @Inject constructor(
 
         } catch (e: Exception) {
             Log.e(TAG, "Error executing select location from list", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_select_location_from_list",
                     requestId = requestId,
@@ -1848,11 +1968,13 @@ class ToolExecutor @Inject constructor(
                 result.dialedNumber?.let { put("dialed_number", it) }
                 result.error?.let { put("error", it) }
                 if (result.speakerphoneEnabled) put("speakerphone_enabled", true)
+                // Call placed but the Speaker button did not end up on: say so rather than stay silent.
+                else if (result.success && speakerphone) put("speakerphone_enabled", false)
             }
 
             Log.i(TAG, "[TOOL_RESULT] agent_press_call_button result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_press_call_button",
                     requestId = requestId,
@@ -1861,7 +1983,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing press call button", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_press_call_button",
                     requestId = requestId,
@@ -1887,7 +2009,7 @@ class ToolExecutor @Inject constructor(
             val resultJson = deviceControlTools.draftCalendarEvent(params)
             Log.i(TAG, "[TOOL_RESULT] agent_draft_calendar_event result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_draft_calendar_event",
                     requestId = requestId,
@@ -1896,11 +2018,165 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing agent_draft_calendar_event", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_draft_calendar_event",
                     requestId = requestId,
                     error = "Failed to draft calendar event: ${e.message}"
+                )
+            )
+        }
+    }
+
+    /**
+     * Make sure every calendar permission in [permissions] is granted, showing the in-app
+     * permission dialog if not. Returns true once they are granted. Otherwise emits the
+     * tool's Error result itself and returns false, so the caller just returns.
+     *
+     * [action] completes "Cannot ... without calendar permission." in the error text.
+     * [reopenCalendarAfterGrant] brings Google Calendar back to the foreground after a
+     * grant that interrupted a bubble session (the save flow has a draft open there).
+     */
+    private suspend fun ensureCalendarPermissions(
+        toolName: String,
+        requestId: String,
+        permissions: List<String>,
+        action: String,
+        reopenCalendarAfterGrant: Boolean
+    ): Boolean {
+        fun allGranted() = permissions.all {
+            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }
+        if (allGranted()) return true
+
+        val permCallback = MainActivity.requestCalendarPermissionCallback
+        if (permCallback == null) {
+            Log.w(TAG, "Calendar permissions not granted and no permission callback available")
+            emitResult(
+                ToolExecutionResult.Error(
+                    toolName = toolName,
+                    requestId = requestId,
+                    error = "Calendar permission not granted and cannot request it (no active Activity)."
+                )
+            )
+            return false
+        }
+
+        Log.i(TAG, "Calendar permissions not granted - showing permission dialog")
+
+        // If bubble overlay is active, we need to bring MainActivity to foreground
+        // so the user can see the permission dialog
+        val wasBubbleActive = BubbleOverlayService.isActive
+        if (wasBubbleActive) {
+            Log.i(TAG, "Bubble overlay active - stopping bubble and bringing MainActivity to foreground for permission dialog")
+            BubbleOverlayService.stop(context, cancelInFlightTools = false)
+            val bringToFrontIntent = android.content.Intent(context, MainActivity::class.java).apply {
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            }
+            context.startActivity(bringToFrontIntent)
+            delay(500) // Let MainActivity come to foreground
+        }
+
+        emitResult(ToolExecutionResult.Status(
+            toolName = toolName,
+            requestId = requestId,
+            status = "waiting_for_calendar_permission",
+            message = "Calendar permission required. Waiting for user to grant."
+        ))
+        val granted = withTimeoutOrNull(60_000L) {
+            suspendCancellableCoroutine<Boolean> { cont ->
+                permCallback(
+                    { // onGranted
+                        Log.i(TAG, "User granted calendar permission")
+                        if (cont.isActive) cont.resume(true)
+                    },
+                    { // onDenied
+                        Log.i(TAG, "User denied calendar permission")
+                        if (cont.isActive) cont.resume(false)
+                    }
+                )
+            }
+        }
+
+        if (granted != true) {
+            val reason = if (granted == null) "Permission request timed out" else "User denied permission"
+            Log.i(TAG, "$reason for $toolName")
+            // Restore bubble if it was active
+            if (wasBubbleActive) {
+                BubbleOverlayService.pendingStartTimestamp = System.currentTimeMillis()
+                BubbleOverlayService.start(context)
+            }
+            emitResult(
+                ToolExecutionResult.Error(
+                    toolName = toolName,
+                    requestId = requestId,
+                    error = "$reason. Cannot $action without calendar permission."
+                )
+            )
+            return false
+        }
+
+        // Wait for permission to propagate, then restore bubble overlay
+        if (wasBubbleActive) {
+            // Poll until permission is actually usable (up to 3 seconds)
+            val permWaitStart = System.currentTimeMillis()
+            while (System.currentTimeMillis() - permWaitStart < 3000) {
+                if (allGranted()) {
+                    Log.i(TAG, "Calendar permissions confirmed after ${System.currentTimeMillis() - permWaitStart}ms")
+                    break
+                }
+                delay(200)
+            }
+            Log.i(TAG, "Restarting bubble overlay after permission grant")
+            BubbleOverlayService.pendingStartTimestamp = System.currentTimeMillis()
+            BubbleOverlayService.start(context)
+            if (reopenCalendarAfterGrant) {
+                // Bring Google Calendar back to foreground so bubble overlays on calendar, not chat
+                val calendarIntent = context.packageManager.getLaunchIntentForPackage("com.google.android.calendar")
+                if (calendarIntent != null) {
+                    calendarIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                    context.startActivity(calendarIntent)
+                    Log.i(TAG, "Brought Google Calendar back to foreground")
+                }
+            }
+            delay(500)
+        }
+        return true
+    }
+
+    /**
+     * Read calendar events from the on-device Calendar Provider.
+     * Checks READ_CALENDAR first and prompts the user if needed.
+     */
+    private suspend fun executeGetCalendarEvents(requestId: String, params: JSONObject) {
+        val toolName = "agent_get_calendar_events"
+        try {
+            val hasPermission = ensureCalendarPermissions(
+                toolName = toolName,
+                requestId = requestId,
+                permissions = listOf(Manifest.permission.READ_CALENDAR),
+                action = "read calendar events",
+                reopenCalendarAfterGrant = false
+            )
+            if (!hasPermission) return
+
+            val resultJson = deviceControlTools.getCalendarEvents(params)
+            Log.i(TAG, "[TOOL_RESULT] $toolName result for requestId=$requestId: count=${resultJson.optInt("count", -1)} success=${resultJson.optBoolean("success", false)}")
+
+            emitResult(
+                ToolExecutionResult.Success(
+                    toolName = toolName,
+                    requestId = requestId,
+                    result = resultJson
+                )
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Error executing $toolName", e)
+            emitResult(
+                ToolExecutionResult.Error(
+                    toolName = toolName,
+                    requestId = requestId,
+                    error = "Failed to read calendar events: ${e.message}"
                 )
             )
         }
@@ -1915,102 +2191,14 @@ class ToolExecutor @Inject constructor(
             Log.i(TAG, "Saving calendar event via ContentProvider")
 
             // Check READ_CALENDAR + WRITE_CALENDAR permission and prompt user if needed
-            val hasCalendarPerms = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
-                && ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED
-            if (!hasCalendarPerms) {
-                val permCallback = MainActivity.requestCalendarPermissionCallback
-                if (permCallback != null) {
-                    Log.i(TAG, "Calendar permissions not granted - showing permission dialog")
-
-                    // If bubble overlay is active, we need to bring MainActivity to foreground
-                    // so the user can see the permission dialog
-                    val wasBubbleActive = BubbleOverlayService.isActive
-                    if (wasBubbleActive) {
-                        Log.i(TAG, "Bubble overlay active - stopping bubble and bringing MainActivity to foreground for permission dialog")
-                        BubbleOverlayService.stop(context)
-                        val bringToFrontIntent = android.content.Intent(context, MainActivity::class.java).apply {
-                            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-                        }
-                        context.startActivity(bringToFrontIntent)
-                        delay(500) // Let MainActivity come to foreground
-                    }
-
-                    _toolResults.emit(ToolExecutionResult.Status(
-                        toolName = "agent_save_calendar_event",
-                        requestId = requestId,
-                        status = "waiting_for_calendar_permission",
-                        message = "Calendar permission required. Waiting for user to grant."
-                    ))
-                    val granted = withTimeoutOrNull(60_000L) {
-                        suspendCancellableCoroutine<Boolean> { cont ->
-                            permCallback(
-                                { // onGranted
-                                    Log.i(TAG, "User granted calendar permission")
-                                    if (cont.isActive) cont.resume(true)
-                                },
-                                { // onDenied
-                                    Log.i(TAG, "User denied calendar permission")
-                                    if (cont.isActive) cont.resume(false)
-                                }
-                            )
-                        }
-                    }
-
-                    if (granted != true) {
-                        val reason = if (granted == null) "Permission request timed out" else "User denied permission"
-                        Log.i(TAG, "$reason for calendar save")
-                        // Restore bubble if it was active
-                        if (wasBubbleActive) {
-                            BubbleOverlayService.pendingStartTimestamp = System.currentTimeMillis()
-                            BubbleOverlayService.start(context)
-                        }
-                        _toolResults.emit(
-                            ToolExecutionResult.Error(
-                                toolName = "agent_save_calendar_event",
-                                requestId = requestId,
-                                error = "$reason. Cannot save calendar event without calendar permission."
-                            )
-                        )
-                        return
-                    }
-
-                    // Wait for permission to propagate, then restore bubble overlay
-                    if (wasBubbleActive) {
-                        // Poll until permission is actually usable (up to 3 seconds)
-                        val permWaitStart = System.currentTimeMillis()
-                        while (System.currentTimeMillis() - permWaitStart < 3000) {
-                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED
-                                && ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED) {
-                                Log.i(TAG, "Calendar permissions confirmed after ${System.currentTimeMillis() - permWaitStart}ms")
-                                break
-                            }
-                            delay(200)
-                        }
-                        // Restart bubble overlay and bring calendar back to foreground
-                        Log.i(TAG, "Restarting bubble overlay after permission grant")
-                        BubbleOverlayService.pendingStartTimestamp = System.currentTimeMillis()
-                        BubbleOverlayService.start(context)
-                        // Bring Google Calendar back to foreground so bubble overlays on calendar, not chat
-                        val calendarIntent = context.packageManager.getLaunchIntentForPackage("com.google.android.calendar")
-                        if (calendarIntent != null) {
-                            calendarIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-                            context.startActivity(calendarIntent)
-                            Log.i(TAG, "Brought Google Calendar back to foreground")
-                        }
-                        delay(500)
-                    }
-                } else {
-                    Log.w(TAG, "Calendar permissions not granted and no permission callback available")
-                    _toolResults.emit(
-                        ToolExecutionResult.Error(
-                            toolName = "agent_save_calendar_event",
-                            requestId = requestId,
-                            error = "Calendar permission not granted and cannot request it (no active Activity)."
-                        )
-                    )
-                    return
-                }
-            }
+            val hasPermission = ensureCalendarPermissions(
+                toolName = "agent_save_calendar_event",
+                requestId = requestId,
+                permissions = listOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR),
+                action = "save calendar event",
+                reopenCalendarAfterGrant = true
+            )
+            if (!hasPermission) return
 
             // Insert event via ContentProvider
             val resultJson = deviceControlTools.saveCalendarEventViaContentProvider(params)
@@ -2026,84 +2214,10 @@ class ToolExecutor @Inject constructor(
                 val accountType = resultJson.optString("account_type", "")
                 val eventUri = resultJson.optString("event_uri", "")
 
-                // Request a sync so Google Calendar's internal cache picks up our insert.
-                // Without this, EventInfoActivity shows "The requested event was not found".
-                // The sync can take 6-15+ seconds (JobScheduler delay + network), so we wait.
-                try {
-                    val account = android.accounts.Account(accountName, accountType)
-                    val extras = android.os.Bundle().apply {
-                        putBoolean(android.content.ContentResolver.SYNC_EXTRAS_MANUAL, true)
-                        putBoolean(android.content.ContentResolver.SYNC_EXTRAS_EXPEDITED, true)
-                    }
-                    android.content.ContentResolver.requestSync(account, android.provider.CalendarContract.AUTHORITY, extras)
-                    Log.i(TAG, "Requested calendar sync for account=$accountName ($accountType)")
-
-                    // Wait for sync to start, then wait for it to finish
-                    val syncStart = System.currentTimeMillis()
-                    val syncTimeout = 20_000L // 20s — sync can take a while via JobScheduler
-
-                    // Phase 1: wait for sync to become active
-                    var syncStarted = false
-                    while (System.currentTimeMillis() - syncStart < syncTimeout) {
-                        if (android.content.ContentResolver.isSyncActive(account, android.provider.CalendarContract.AUTHORITY)) {
-                            syncStarted = true
-                            Log.i(TAG, "Calendar sync started after ${System.currentTimeMillis() - syncStart}ms")
-                            break
-                        }
-                        delay(200)
-                    }
-
-                    if (syncStarted) {
-                        // Phase 2: wait for sync to complete
-                        while (System.currentTimeMillis() - syncStart < syncTimeout) {
-                            if (!android.content.ContentResolver.isSyncActive(account, android.provider.CalendarContract.AUTHORITY)) {
-                                Log.i(TAG, "Calendar sync completed after ${System.currentTimeMillis() - syncStart}ms")
-                                break
-                            }
-                            delay(200)
-                        }
-                    }
-
-                    val elapsed = System.currentTimeMillis() - syncStart
-                    if (elapsed >= syncTimeout) {
-                        Log.w(TAG, "Calendar sync timed out after ${syncTimeout}ms, proceeding anyway")
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Calendar sync wait failed (non-fatal): ${e.message}")
-                }
-
-                // Open the event in Google Calendar
-                if (eventUri.isNotEmpty()) {
-                    val uri = android.net.Uri.parse(eventUri)
-                    val eventDetails = context.contentResolver.query(
-                        uri, arrayOf("_id", "dtstart", "dtend"), null, null, null
-                    )?.use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            Triple(
-                                cursor.getLong(cursor.getColumnIndexOrThrow("_id")),
-                                cursor.getLong(cursor.getColumnIndexOrThrow("dtstart")),
-                                cursor.getLong(cursor.getColumnIndexOrThrow("dtend"))
-                            )
-                        } else null
-                    }
-
-                    if (eventDetails != null) {
-                        val (eventId, beginTime, endTime) = eventDetails
-                        Log.i(TAG, "Opening event (id=$eventId, begin=$beginTime, end=$endTime): $eventUri")
-                        val viewIntent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
-                            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                            setPackage("com.google.android.calendar")
-                            putExtra("beginTime", beginTime)
-                            putExtra("endTime", endTime)
-                        }
-                        context.startActivity(viewIntent)
-                    } else {
-                        Log.w(TAG, "Event not found in ContentProvider after insert: $eventUri")
-                    }
-                }
+                syncAndShowCalendarEvent(accountName, accountType, eventUri)
             }
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_save_calendar_event",
                     requestId = requestId,
@@ -2112,13 +2226,152 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing save calendar event", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_save_calendar_event",
                     requestId = requestId,
                     error = "Failed to save calendar event: ${e.message}"
                 )
             )
+        }
+    }
+
+    /**
+     * Change an existing calendar event via the Calendar Provider, then sync and show it.
+     * Checks READ_CALENDAR + WRITE_CALENDAR first and prompts the user if needed.
+     */
+    private suspend fun executeEditCalendarEvent(requestId: String, params: JSONObject) {
+        val toolName = "agent_edit_calendar_event"
+        try {
+            val hasPermission = ensureCalendarPermissions(
+                toolName = toolName,
+                requestId = requestId,
+                permissions = listOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR),
+                action = "edit calendar event",
+                reopenCalendarAfterGrant = false
+            )
+            if (!hasPermission) return
+
+            val outcome = deviceControlTools.editCalendarEvent(params)
+            Log.i(TAG, "[TOOL_RESULT] $toolName result for requestId=$requestId: ${outcome.result.toString(2)}")
+
+            outcome.show?.let { show ->
+                syncAndShowCalendarEvent(
+                    show.accountName, show.accountType, show.eventUri,
+                    beginMillis = show.beginMillis, endMillis = show.endMillis
+                )
+            }
+
+            emitResult(
+                ToolExecutionResult.Success(
+                    toolName = toolName,
+                    requestId = requestId,
+                    result = outcome.result
+                )
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Error executing $toolName", e)
+            emitResult(
+                ToolExecutionResult.Error(
+                    toolName = toolName,
+                    requestId = requestId,
+                    error = "Failed to edit calendar event: ${e.message}"
+                )
+            )
+        }
+    }
+
+    /**
+     * After a calendar write: ask the account to sync, wait for that sync, then open the event in
+     * Google Calendar. Shared by save and edit.
+     *
+     * [beginMillis] / [endMillis] say which occurrence to show. Left null, the event's own
+     * dtstart/dtend are used, which is right for a one-off; an edit passes them because a
+     * repeating event's row has no dtend and its dtstart is the first occurrence, not the edited one.
+     */
+    private suspend fun syncAndShowCalendarEvent(
+        accountName: String,
+        accountType: String,
+        eventUri: String,
+        beginMillis: Long? = null,
+        endMillis: Long? = null
+    ) {
+        // Request a sync so Google Calendar's internal cache picks up our write.
+        // Without this, EventInfoActivity shows "The requested event was not found".
+        // The sync can take 6-15+ seconds (JobScheduler delay + network), so we wait.
+        try {
+            val account = android.accounts.Account(accountName, accountType)
+            val extras = android.os.Bundle().apply {
+                putBoolean(android.content.ContentResolver.SYNC_EXTRAS_MANUAL, true)
+                putBoolean(android.content.ContentResolver.SYNC_EXTRAS_EXPEDITED, true)
+            }
+            android.content.ContentResolver.requestSync(account, android.provider.CalendarContract.AUTHORITY, extras)
+            Log.i(TAG, "Requested calendar sync for account=$accountName ($accountType)")
+
+            // Wait for sync to start, then wait for it to finish
+            val syncStart = System.currentTimeMillis()
+            val syncTimeout = 20_000L // 20s — sync can take a while via JobScheduler
+
+            // Phase 1: wait for sync to become active
+            var syncStarted = false
+            while (System.currentTimeMillis() - syncStart < syncTimeout) {
+                if (android.content.ContentResolver.isSyncActive(account, android.provider.CalendarContract.AUTHORITY)) {
+                    syncStarted = true
+                    Log.i(TAG, "Calendar sync started after ${System.currentTimeMillis() - syncStart}ms")
+                    break
+                }
+                delay(200)
+            }
+
+            if (syncStarted) {
+                // Phase 2: wait for sync to complete
+                while (System.currentTimeMillis() - syncStart < syncTimeout) {
+                    if (!android.content.ContentResolver.isSyncActive(account, android.provider.CalendarContract.AUTHORITY)) {
+                        Log.i(TAG, "Calendar sync completed after ${System.currentTimeMillis() - syncStart}ms")
+                        break
+                    }
+                    delay(200)
+                }
+            }
+
+            val elapsed = System.currentTimeMillis() - syncStart
+            if (elapsed >= syncTimeout) {
+                Log.w(TAG, "Calendar sync timed out after ${syncTimeout}ms, proceeding anyway")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Calendar sync wait failed (non-fatal): ${e.message}")
+        }
+
+        // Open the event in Google Calendar
+        if (eventUri.isNotEmpty()) {
+            val uri = android.net.Uri.parse(eventUri)
+            val eventDetails = context.contentResolver.query(
+                uri, arrayOf("_id", "dtstart", "dtend"), null, null, null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    Triple(
+                        cursor.getLong(cursor.getColumnIndexOrThrow("_id")),
+                        cursor.getLong(cursor.getColumnIndexOrThrow("dtstart")),
+                        cursor.getLong(cursor.getColumnIndexOrThrow("dtend"))
+                    )
+                } else null
+            }
+
+            if (eventDetails != null) {
+                val eventId = eventDetails.first
+                val beginTime = beginMillis ?: eventDetails.second
+                val endTime = endMillis ?: eventDetails.third
+                Log.i(TAG, "Opening event (id=$eventId, begin=$beginTime, end=$endTime): $eventUri")
+                val viewIntent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    setPackage("com.google.android.calendar")
+                    putExtra("beginTime", beginTime)
+                    putExtra("endTime", endTime)
+                }
+                context.startActivity(viewIntent)
+            } else {
+                Log.w(TAG, "Event not found in ContentProvider after write: $eventUri")
+            }
         }
     }
 
@@ -2131,7 +2384,7 @@ class ToolExecutor @Inject constructor(
             val resultJson = deviceControlTools.deleteAlarm(params)
             Log.i(TAG, "[TOOL_RESULT] agent_delete_alarm result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_delete_alarm",
                     requestId = requestId,
@@ -2140,7 +2393,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing agent_delete_alarm", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_delete_alarm",
                     requestId = requestId,
@@ -2159,7 +2412,7 @@ class ToolExecutor @Inject constructor(
             val resultJson = deviceControlTools.dismissAlarm()
             Log.i(TAG, "[TOOL_RESULT] agent_dismiss_alarm result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_dismiss_alarm",
                     requestId = requestId,
@@ -2168,7 +2421,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing agent_dismiss_alarm", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_dismiss_alarm",
                     requestId = requestId,
@@ -2187,7 +2440,7 @@ class ToolExecutor @Inject constructor(
             val resultJson = deviceControlTools.dismissTimer()
             Log.i(TAG, "[TOOL_RESULT] agent_dismiss_timer result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_dismiss_timer",
                     requestId = requestId,
@@ -2196,7 +2449,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing agent_dismiss_timer", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_dismiss_timer",
                     requestId = requestId,
@@ -2215,7 +2468,7 @@ class ToolExecutor @Inject constructor(
             val resultJson = deviceControlTools.stopRinging()
             Log.i(TAG, "[TOOL_RESULT] agent_stop_ringing result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_stop_ringing",
                     requestId = requestId,
@@ -2224,7 +2477,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing agent_stop_ringing", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_stop_ringing",
                     requestId = requestId,
@@ -2258,7 +2511,7 @@ class ToolExecutor @Inject constructor(
                 put("message", message)
             }
             Log.i(TAG, "[TOOL_RESULT] agent_snooze_rage_shake result for requestId=$requestId: ${resultJson.toString(2)}")
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_snooze_rage_shake",
                     requestId = requestId,
@@ -2267,7 +2520,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing agent_snooze_rage_shake", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_snooze_rage_shake",
                     requestId = requestId,
@@ -2281,7 +2534,7 @@ class ToolExecutor @Inject constructor(
         Log.i(TAG, "Executing agent_submit_bug_report")
         val message = params.optString("message").takeIf { it.isNotBlank() }
         if (message == null) {
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_submit_bug_report",
                     requestId = requestId,
@@ -2298,7 +2551,7 @@ class ToolExecutor @Inject constructor(
                 put("message", "Bug report submitted.")
             }
             Log.i(TAG, "[TOOL_RESULT] agent_submit_bug_report result for requestId=$requestId: ${resultJson.toString(2)}")
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_submit_bug_report",
                     requestId = requestId,
@@ -2308,7 +2561,7 @@ class ToolExecutor @Inject constructor(
         } else {
             val err = result.exceptionOrNull()
             Log.e(TAG, "Error executing agent_submit_bug_report", err)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_submit_bug_report",
                     requestId = requestId,
@@ -2327,7 +2580,7 @@ class ToolExecutor @Inject constructor(
             val resultJson = deviceControlTools.dismissAmdroidAlarm()
             Log.i(TAG, "[TOOL_RESULT] agent_dismiss_amdroid_alarm result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_dismiss_amdroid_alarm",
                     requestId = requestId,
@@ -2336,7 +2589,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing agent_dismiss_amdroid_alarm", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_dismiss_amdroid_alarm",
                     requestId = requestId,
@@ -2361,7 +2614,7 @@ class ToolExecutor @Inject constructor(
             val resultJson = action(params)
             Log.i(TAG, "[TOOL_RESULT] $toolName result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = toolName,
                     requestId = requestId,
@@ -2370,7 +2623,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing $toolName", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = toolName,
                     requestId = requestId,
@@ -2391,7 +2644,7 @@ class ToolExecutor @Inject constructor(
         val callback = MainActivity.requestGoogleContactsConsentCallback
         if (callback == null) {
             Log.w(TAG, "No Google Contacts consent callback registered (no foreground Activity)")
-            _toolResults.emit(ToolExecutionResult.Success(
+            emitResult(ToolExecutionResult.Success(
                 toolName = toolName,
                 requestId = requestId,
                 result = JSONObject().put("declined", true).put("reason", "No UI available for consent")
@@ -2400,7 +2653,7 @@ class ToolExecutor @Inject constructor(
         }
 
         Log.i(TAG, "🔗 Requesting Google Contacts consent")
-        _toolResults.emit(ToolExecutionResult.Status(
+        emitResult(ToolExecutionResult.Status(
             toolName = toolName,
             requestId = requestId,
             status = "waiting_for_google_contacts_consent",
@@ -2413,7 +2666,7 @@ class ToolExecutor @Inject constructor(
         val heartbeat = scope.launch {
             while (true) {
                 delay(30_000L)
-                _toolResults.emit(ToolExecutionResult.Status(
+                emitResult(ToolExecutionResult.Status(
                     toolName = toolName,
                     requestId = requestId,
                     status = "waiting_for_google_contacts_consent",
@@ -2450,12 +2703,12 @@ class ToolExecutor @Inject constructor(
                 result.put("server_auth_code", outcome)
             }
         }
-        _toolResults.emit(ToolExecutionResult.Success(toolName = toolName, requestId = requestId, result = result))
+        emitResult(ToolExecutionResult.Success(toolName = toolName, requestId = requestId, result = result))
     }
 
     // Method to list available tools (useful for discovery)
     fun getAvailableTools(): List<String> {
-        return listOf("agent_launch_app", "agent_whatsapp_select_chat", "agent_whatsapp_draft_message", "agent_whatsapp_send_message", "agent_sms_select_chat", "agent_sms_draft_message", "agent_sms_send_message", "agent_dismiss_draft", "agent_disable_continuous_listening", "agent_set_tts_enabled", "agent_play_youtube_music", "agent_queue_youtube_music", "agent_search_google_maps_location", "agent_search_google_maps_phrase", "agent_get_google_maps_directions", "agent_recenter_google_maps", "agent_fullscreen_google_maps", "agent_select_location_from_list", "agent_set_alarm", "agent_set_timer", "agent_dismiss_alarm", "agent_dismiss_timer", "agent_stop_ringing", "agent_get_next_alarm", "agent_delete_alarm", "agent_dismiss_amdroid_alarm", "agent_toggle_flashlight", "agent_draft_calendar_event", "agent_save_calendar_event", "agent_dial_phone_number", "agent_set_volume", "agent_lookup_phone_contacts")
+        return listOf("agent_launch_app", "agent_whatsapp_select_chat", "agent_whatsapp_draft_message", "agent_whatsapp_send_message", "agent_sms_select_chat", "agent_sms_draft_message", "agent_sms_send_message", "agent_dismiss_draft", "agent_disable_continuous_listening", "agent_set_tts_enabled", "agent_play_youtube_music", "agent_queue_youtube_music", "agent_search_google_maps_location", "agent_search_google_maps_phrase", "agent_get_google_maps_directions", "agent_recenter_google_maps", "agent_fullscreen_google_maps", "agent_select_location_from_list", "agent_set_alarm", "agent_set_timer", "agent_dismiss_alarm", "agent_dismiss_timer", "agent_stop_ringing", "agent_get_next_alarm", "agent_delete_alarm", "agent_dismiss_amdroid_alarm", "agent_toggle_flashlight", "agent_draft_calendar_event", "agent_save_calendar_event", "agent_edit_calendar_event", "agent_get_calendar_events", "agent_dial_phone_number", "agent_set_volume", "agent_lookup_phone_contacts")
     }
     
     private suspend fun executeLogHealthData(requestId: String, params: JSONObject) {
@@ -2496,7 +2749,7 @@ class ToolExecutor @Inject constructor(
                 val topUpCallback = MainActivity.requestHealthConnectPermissionCallback
                 if (topUpCallback != null) {
                     Log.i(TAG, "🏥 Missing HC perms (${missingPerms.size}/${desiredPerms.size}); requesting full bundle upfront")
-                    _toolResults.emit(
+                    emitResult(
                         ToolExecutionResult.Status(
                             toolName = "agent_log_health_data",
                             requestId = requestId,
@@ -2525,7 +2778,7 @@ class ToolExecutor @Inject constructor(
                     val permCallback = MainActivity.requestHealthConnectPermissionCallback
                     if (permCallback != null) {
                         Log.i(TAG, "🏥 HC permission missing (${initialHcResult.permission}); showing permission dialog")
-                        _toolResults.emit(
+                        emitResult(
                             ToolExecutionResult.Status(
                                 toolName = "agent_log_health_data",
                                 requestId = requestId,
@@ -2643,7 +2896,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] agent_log_health_data result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_log_health_data",
                     requestId = requestId,
@@ -2652,7 +2905,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing agent_log_health_data", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_log_health_data",
                     requestId = requestId,
@@ -2668,7 +2921,7 @@ class ToolExecutor @Inject constructor(
 
             val callback = MainActivity.openHealthAppSettingsCallback
             val opened = if (callback != null) {
-                _toolResults.emit(
+                emitResult(
                     ToolExecutionResult.Status(
                         toolName = "agent_open_health_app_settings",
                         requestId = requestId,
@@ -2695,7 +2948,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] agent_open_health_app_settings result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_open_health_app_settings",
                     requestId = requestId,
@@ -2704,7 +2957,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing agent_open_health_app_settings", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_open_health_app_settings",
                     requestId = requestId,
@@ -2729,7 +2982,7 @@ class ToolExecutor @Inject constructor(
 
             Log.i(TAG, "[TOOL_RESULT] agent_close_other_app result for requestId=$requestId: ${resultJson.toString(2)}")
 
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_close_other_app",
                     requestId = requestId,
@@ -2738,7 +2991,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing close other app", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_close_other_app",
                     requestId = requestId,
@@ -2757,7 +3010,7 @@ class ToolExecutor @Inject constructor(
                 result.error?.let { put("error", it) }
             }
             Log.i(TAG, "[TOOL_RESULT] agent_press_back result for requestId=$requestId: ${resultJson.toString(2)}")
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_press_back",
                     requestId = requestId,
@@ -2766,7 +3019,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing press back", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_press_back",
                     requestId = requestId,
@@ -2788,7 +3041,7 @@ class ToolExecutor @Inject constructor(
                 result.error?.let { put("error", it) }
             }
             Log.i(TAG, "[TOOL_RESULT] agent_get_ui result for requestId=$requestId: success=${result.success}, nodes=${result.nodeCount}")
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_get_ui",
                     requestId = requestId,
@@ -2797,7 +3050,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing get ui", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_get_ui",
                     requestId = requestId,
@@ -2822,7 +3075,7 @@ class ToolExecutor @Inject constructor(
                 result.error?.let { put("error", it) }
             }
             Log.i(TAG, "[TOOL_RESULT] agent_peek_app result for requestId=$requestId: success=${result.success}, peeked=${result.peekedPackage}, nodes=${result.nodeCount}")
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_peek_app",
                     requestId = requestId,
@@ -2831,7 +3084,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing peek app", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_peek_app",
                     requestId = requestId,
@@ -2853,7 +3106,7 @@ class ToolExecutor @Inject constructor(
                 result.error?.let { put("error", it) }
             }
             Log.i(TAG, "[TOOL_RESULT] agent_click result for requestId=$requestId: ${resultJson.toString(2)}")
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_click",
                     requestId = requestId,
@@ -2862,11 +3115,57 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing click", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_click",
                     requestId = requestId,
                     error = "Failed to click element: ${e.message}"
+                )
+            )
+        }
+    }
+
+    private suspend fun executeScroll(requestId: String, params: JSONObject) {
+        try {
+            val direction = params.getString("direction")
+            val elementId = if (params.has("element_id") && !params.isNull("element_id")) {
+                params.getInt("element_id")
+            } else {
+                null
+            }
+            val untilText = if (params.has("until_text") && !params.isNull("until_text")) {
+                params.getString("until_text").takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+            Log.i(TAG, "agent_scroll invoked, direction=$direction, element_id=$elementId, until_text=$untilText")
+            val result = screenAgentTools.scroll(direction, elementId, untilText)
+            val resultJson = JSONObject().apply {
+                put("success", result.success)
+                result.moved?.let { put("moved", it) }
+                put("scrolls", result.scrolls)
+                result.found?.let { put("found", it) }
+                result.matchedText?.let { put("matched_text", it) }
+                put("dump", result.dump)
+                put("node_count", result.nodeCount)
+                result.error?.let { put("error", it) }
+            }
+            Log.i(TAG, "[TOOL_RESULT] agent_scroll result for requestId=$requestId: success=${result.success}, " +
+                "moved=${result.moved}, scrolls=${result.scrolls}, found=${result.found}, nodes=${result.nodeCount}")
+            emitResult(
+                ToolExecutionResult.Success(
+                    toolName = "agent_scroll",
+                    requestId = requestId,
+                    result = resultJson
+                )
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Error executing scroll", e)
+            emitResult(
+                ToolExecutionResult.Error(
+                    toolName = "agent_scroll",
+                    requestId = requestId,
+                    error = "Failed to scroll: ${e.message}"
                 )
             )
         }
@@ -2891,7 +3190,7 @@ class ToolExecutor @Inject constructor(
                 result.error?.let { put("error", it) }
             }
             Log.i(TAG, "[TOOL_RESULT] agent_insert_text result for requestId=$requestId: ${resultJson.toString(2)}")
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Success(
                     toolName = "agent_insert_text",
                     requestId = requestId,
@@ -2900,7 +3199,7 @@ class ToolExecutor @Inject constructor(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error executing insert text", e)
-            _toolResults.emit(
+            emitResult(
                 ToolExecutionResult.Error(
                     toolName = "agent_insert_text",
                     requestId = requestId,

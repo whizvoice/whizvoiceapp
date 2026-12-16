@@ -47,6 +47,15 @@ class WhizAccessibilityService : AccessibilityService() {
         @Volatile
         private var instance: WhizAccessibilityService? = null
 
+        /**
+         * uptimeMillis of the last TYPE_WINDOW_CONTENT_CHANGED event from any app. agent_scroll
+         * waits for this to go quiet before it trusts a read of the tree: while content is still
+         * moving, two reads in a row can both be stale.
+         */
+        @Volatile
+        var lastContentChangeUptimeMs: Long = 0L
+            private set
+
         // StateFlow to track service connection state
         private val _serviceState = MutableStateFlow(ServiceState.DISCONNECTED)
         val serviceState: StateFlow<ServiceState> = _serviceState.asStateFlow()
@@ -188,6 +197,17 @@ class WhizAccessibilityService : AccessibilityService() {
         }
         registerReceiver(dumpReceiver, IntentFilter(ACTION_DUMP_UI), Context.RECEIVER_EXPORTED)
         Log.d(TAG, "UI dump broadcast receiver registered")
+
+        // The system binding this service is what brings the process back after a kill or
+        // reinstall, with nothing on screen. Retry the wake-word service from here in case the
+        // start in Application.onCreate was refused.
+        try {
+            com.example.whiz.services.WakeWordServiceSupervisor.from(this).ensureRunning(
+                com.example.whiz.services.WakeWordStartTrigger.ACCESSIBILITY_CONNECTED
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not check the wake-word service on connect", e)
+        }
     }
 
     /**
@@ -269,6 +289,9 @@ class WhizAccessibilityService : AccessibilityService() {
                 }
                 AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                     Log.v(TAG, "View clicked in: ${it.packageName}")
+                }
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                    lastContentChangeUptimeMs = android.os.SystemClock.uptimeMillis()
                 }
                 else -> {
                     // Handle other event types if needed
@@ -616,6 +639,61 @@ class WhizAccessibilityService : AccessibilityService() {
             }
         }
     }
+
+    /**
+     * A swipe that ends with the finger resting at the end point for [holdAtEndMs] before lifting,
+     * so the content stops where the finger stops. [performScrollGesture] lifts at full speed,
+     * which flings the content well past the swipe distance. The rest is a continuation of the
+     * swipe stroke, dispatched as a second gesture (the platform keeps the finger down between).
+     *
+     * @return true if both parts were dispatched and completed
+     */
+    suspend fun performScrollGestureWithHold(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        duration: Long,
+        holdAtEndMs: Long
+    ): Boolean {
+        return try {
+            val swipePath = Path().apply {
+                moveTo(startX, startY)
+                lineTo(endX, endY)
+            }
+            val swipe = GestureDescription.StrokeDescription(swipePath, 0, duration, true)
+            if (!dispatchGestureAndAwait(GestureDescription.Builder().addStroke(swipe).build())) {
+                return false
+            }
+            val restPath = Path().apply {
+                moveTo(endX, endY)
+                lineTo(endX, endY)
+            }
+            val rest = swipe.continueStroke(restPath, 0, holdAtEndMs, false)
+            dispatchGestureAndAwait(GestureDescription.Builder().addStroke(rest).build())
+        } catch (e: Exception) {
+            Log.e(TAG, "Error performing scroll gesture with hold", e)
+            false
+        }
+    }
+
+    private suspend fun dispatchGestureAndAwait(gesture: GestureDescription): Boolean =
+        suspendCancellableCoroutine { continuation ->
+            val callback = object : AccessibilityService.GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    if (continuation.isActive) continuation.resume(true)
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    Log.w(TAG, "Gesture was cancelled")
+                    if (continuation.isActive) continuation.resume(false)
+                }
+            }
+            if (!dispatchGesture(gesture, callback, null)) {
+                Log.e(TAG, "Failed to dispatch gesture")
+                if (continuation.isActive) continuation.resume(false)
+            }
+        }
 
     /**
      * Checks if an app is installed

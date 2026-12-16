@@ -12,7 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # ---------------------------------------------------------------------------
 # Constants — update these when uploading a new snapshot
 # ---------------------------------------------------------------------------
-SNAPSHOT_VERSION="x86_64-v4"
+SNAPSHOT_VERSION="x86_64-v6"
 RELEASE_TAG="emulator-snapshot-${SNAPSHOT_VERSION}"
 REPO="whizvoice/whizvoiceapp"
 AVD_NAME="whiz-test-device"

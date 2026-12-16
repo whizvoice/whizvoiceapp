@@ -100,6 +100,13 @@ class MainActivity : ComponentActivity() {
         @Volatile
         var cancelUnlockPromptCallback: (() -> Unit)? = null
 
+        // Callback for a user action (an utterance) that should bring the keyguard prompt back
+        // for a parked tool, with no extra tap. Without it the prompt
+        // only returned on a screen-on, which never comes while Whiz sits over the lock screen
+        // with the screen lit (bug report 1988). No-op when the prompt is already up.
+        @Volatile
+        var userRepromptUnlockCallback: ((reason: String) -> Unit)? = null
+
         // Callback for a screen-agent tool parked waiting for the accessibility service: surfaces
         // the enable / reconnect dialog and brings MainActivity to the front so it is visible.
         @Volatile
@@ -243,6 +250,9 @@ class MainActivity : ComponentActivity() {
 
     // Pending held re-prompt (see screenOnReceiver). Cancelled on unlock, screen-off, and teardown.
     private var rePromptJob: Job? = null
+
+    // Keeps a user-triggered re-prompt from landing on top of a prompt that is already up.
+    private val unlockRepromptGate = com.example.whiz.tools.UnlockRepromptGate()
 
     // Expose NavController for testing
     fun getNavController(): NavHostController? = if (::navController.isInitialized) navController else null
@@ -566,6 +576,7 @@ class MainActivity : ComponentActivity() {
                 // Must clear showWhenLocked so the keyguard PIN entry can appear
                 // (otherwise our activity occludes the keyguard, causing a deadlock)
                 setShowWhenLocked(false)
+                unlockRepromptGate.notePromptShown()
 
                 // Ask the system to dismiss the keyguard right away. This is what triggers a face
                 // attempt (face does not re-run on its own while the lock screen sits there); when
@@ -625,6 +636,23 @@ class MainActivity : ComponentActivity() {
             releaseUnlockWakeLock()
             setShowWhenLocked(true)
             Log.d(TAG, "Unlock prompt torn down (parked wait cancelled)")
+        }
+
+        // Re-show the unlock prompt for a parked tool when the user speaks.
+        userRepromptUnlockCallback = { reason ->
+            runOnUiThread {
+                val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                val awaiting = ::toolExecutor.isInitialized && toolExecutor.isAwaitingUnlock.value
+                val resumed = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                if (unlockRepromptGate.shouldReprompt(awaiting, km.isKeyguardLocked, resumed)) {
+                    Log.i(TAG, "Re-prompting unlock for parked tool (trigger=$reason)")
+                    // A held screen-on re-prompt would fire a second prompt on top of this one.
+                    rePromptJob?.cancel()
+                    toolExecutor.retryUnlockPrompt()
+                } else if (awaiting) {
+                    Log.d(TAG, "Not re-prompting unlock (trigger=$reason, keyguardLocked=${km.isKeyguardLocked}, resumed=$resumed) - prompt already up or just shown")
+                }
+            }
         }
 
         // Set up static callback for a tool parked waiting for the accessibility service. The
@@ -1431,6 +1459,12 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         Log.d("MainActivity", "Main Activity Resumed")
+        if (::toolExecutor.isInitialized && toolExecutor.isAwaitingUnlock.value) {
+            // Back in front with a tool still parked: the unlock prompt went away without an
+            // unlock. Logged because the dismiss callbacks alone did not show this in report 1988.
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            Log.i(TAG, "Resumed with a tool parked for unlock (keyguardLocked=${km.isKeyguardLocked}) - unlock prompt is no longer showing")
+        }
         if (::inactivityTimer.isInitialized) {
             // Screen-off / app-switch time counts as idle; close now if the 3-min
             // deadline already elapsed while we were away (bug #1347).
@@ -1561,6 +1595,7 @@ class MainActivity : ComponentActivity() {
         finishAndRemoveTaskCallback = null
         requestUnlockCallback = null
         cancelUnlockPromptCallback = null
+        userRepromptUnlockCallback = null
         requestAccessibilityCallback = null
         requestContactsPermissionCallback = null
         requestCalendarPermissionCallback = null

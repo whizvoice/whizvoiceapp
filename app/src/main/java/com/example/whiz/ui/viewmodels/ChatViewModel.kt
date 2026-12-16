@@ -302,6 +302,11 @@ class ChatViewModel @Inject constructor(
     private val _isResponding = MutableStateFlow(false)
     val isResponding = _isResponding.asStateFlow()
 
+    // Brings the keyguard prompt back for a screen-agent tool parked until the phone is unlocked.
+    private fun retryUnlockPrompt(reason: String) {
+        com.example.whiz.MainActivity.userRepromptUnlockCallback?.invoke(reason)
+    }
+
     // --- Text-to-Speech State ---
     private val _isTTSInitialized = MutableStateFlow(false)
     val isTTSInitialized = _isTTSInitialized.asStateFlow() // Expose for testing
@@ -474,6 +479,9 @@ class ChatViewModel @Inject constructor(
                     if (transcription.isNotBlank()) {
                         Log.d(TAG, "Received voice transcription: '$transcription' (bubbleActive=$bubbleActive)")
                         voiceManager.lastProcessedTranscriptionSeq = emission.seq
+                        // Speaking while a tool is parked for unlock brings the prompt back
+                        // (no-op unless parked, locked, and the prompt is not already up).
+                        retryUnlockPrompt("utterance")
                         updateInputText(transcription, fromVoice = true)
                         sendUserInput(transcription)
                     }
@@ -1555,7 +1563,17 @@ class ChatViewModel @Inject constructor(
     fun sendUserInput(text: String = _inputText.value) {
         val trimmedText = text.trim()
         if (trimmedText.isBlank()) return
-        
+
+        // A message that is only a close phrase ("that's it", "thanks, that's all") closes the
+        // app here, without asking the server. It is deliberately not saved or sent: a saved
+        // but unsent message would be retried as an orphan when this chat is next opened, and
+        // the LLM would then close the app again.
+        if (com.example.whiz.tools.ClosePhraseMatcher.isClosePhrase(trimmedText)) {
+            Log.i(TAG, "Close phrase '$trimmedText' — closing app locally, not sending")
+            toolExecutor.closeAppLocally()
+            return
+        }
+
         // 🔧 CRITICAL LOGGING: Log what we're about to send
         Log.d(TAG, "📤 SEND_USER_INPUT: Starting send for content='$trimmedText'")
         
@@ -2131,6 +2149,13 @@ class ChatViewModel @Inject constructor(
             val bubbleTTSActive = BubbleOverlayService.isActive || BubbleOverlayService.isPendingStart
             if (!bubbleTTSActive && (!isVoiceResponseEnabled.value || !appLifecycleService.isInForeground())) {
                 Log.d(TAG, "startQueuedTTS: skipping - voiceResponse=${isVoiceResponseEnabled.value}, foreground=${appLifecycleService.isInForeground()}, bubbleTTS=$bubbleTTSActive")
+                pendingTTSMessage = null
+                return
+            }
+            // The bubble bypass above must not outlive the screen: a reply queued while the user
+            // was talking is dropped if they have locked the phone since.
+            if (!voiceManager.lockScreenAllowsVoice()) {
+                Log.d(TAG, "startQueuedTTS: skipping - screen is locked")
                 pendingTTSMessage = null
                 return
             }

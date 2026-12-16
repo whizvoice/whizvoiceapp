@@ -43,6 +43,14 @@ class ToolExecutorLaunchToolsTest {
     }
 
     @Test
+    fun `agent_scroll is advertised as a generic screen tool`() {
+        val scroll = toolsForLaunchResult(emptyList()).firstOrNull { it.first == "agent_scroll" }
+        assertTrue("agent_scroll missing from the generic tools", scroll != null)
+        assertTrue("scroll description should say it works in any app: ${scroll!!.second}",
+            scroll.second.contains("any app", ignoreCase = true))
+    }
+
+    @Test
     fun `no tool name is duplicated`() {
         val names = toolsForLaunchResult(draftAndSend).map { it.first }
         assertEquals(names.distinct(), names)

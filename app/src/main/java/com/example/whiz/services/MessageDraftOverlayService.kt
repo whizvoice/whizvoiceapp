@@ -62,6 +62,18 @@ class MessageDraftOverlayService : Service() {
         var currentDraftMessage: String? = null
             private set
 
+        /** The app (and chat, when readable) the current draft was made in. Written by the draft
+         *  tools once the overlay is visible; like [currentDraftMessage] it outlives the overlay
+         *  so a later send or redraft can go back there. Cleared on send and on dismiss. */
+        @Volatile
+        var currentDraftRecord: com.example.whiz.tools.DraftRecord? = null
+
+        /** Forget the draft's text and where it was made: it was sent, or the user discarded it. */
+        fun clearDraft() {
+            currentDraftMessage = null
+            currentDraftRecord = null
+        }
+
         /** True once the overlay view is confirmed attached + visible on screen
          *  (set after addView in a post{} pass). NOT the same as "startService
          *  succeeded" — addView creating a ViewRoot does not guarantee visibility. */
