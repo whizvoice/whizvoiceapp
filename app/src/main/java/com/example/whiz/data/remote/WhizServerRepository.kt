@@ -105,6 +105,7 @@ class WhizServerRepository @Inject constructor(
     
     // Track active (in-flight) request IDs for cancellation on bubble dismiss
     private val activeRequestIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private val cancelledTurns = CancelledTurns()
 
     // Pending tool_result acks: in-memory at-least-once delivery for device→server tool_result
     // messages. OkHttp's send() returns true on buffer-accept, not on peer receipt, so frames
@@ -232,6 +233,8 @@ class WhizServerRepository @Inject constructor(
         Log.d(TAG, "Cancelling ${requestIds.size} active request(s): $requestIds")
         var sentCount = 0
         for (requestId in requestIds) {
+            // Even when the send works: it can still be lost on a dying connection
+            cancelledTurns.add(requestId)
             if (sendCancelRequest(requestId)) {
                 sentCount++
             }
@@ -670,10 +673,25 @@ class WhizServerRepository @Inject constructor(
                                 Log.i(TAG, "🔧 Tool: ${jsonObject.optString("tool", "unknown")}")
                                 Log.i(TAG, "🔧 Request ID: ${jsonObject.optString("request_id", "none")}")
                                 Log.i(TAG, "🔧 Full request: ${jsonObject.toString(2)}")
-                                
-                                scope.launch { 
-                                    Log.d(TAG, "🔧 Emitting ToolExecution event")
-                                    emitEvent(WebSocketEvent.ToolExecution(jsonObject, requestId, conversationId))
+
+                                // Acknowledge on the connection the command came in on: the
+                                // repository's own reference may already point at a newer one.
+                                requestId?.let {
+                                    val chatId = if (jsonObject.isNull("client_chat_id")) null else jsonObject.getString("client_chat_id")
+                                    val sent = webSocket.send(ToolExecutionAck.frame(it, chatId, formatTimestamp(System.currentTimeMillis())))
+                                    if (!sent) Log.w(TAG, "🔧 Could not acknowledge tool command $it - connection is closing")
+                                }
+
+                                val cancelledTurn = cancelledTurns.turnOf(jsonObject)
+                                if (cancelledTurn != null) {
+                                    // The server missed the cancel, or this crossed it on the way
+                                    Log.i(TAG, "🔧 Refusing tool command $requestId: the user cancelled turn $cancelledTurn")
+                                    sendCancelRequest(cancelledTurn)
+                                } else {
+                                    scope.launch {
+                                        Log.d(TAG, "🔧 Emitting ToolExecution event")
+                                        emitEvent(WebSocketEvent.ToolExecution(jsonObject, requestId, conversationId))
+                                    }
                                 }
                                 messageHandled = true
                             }

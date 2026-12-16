@@ -178,11 +178,16 @@ class ToolExecutor @Inject constructor(
                 toEmit = result
             }
         }
+        when (toEmit) {
+            is ToolExecutionResult.Success -> requestGuard.remember(toEmit.requestId, toEmit)
+            is ToolExecutionResult.Error -> requestGuard.remember(toEmit.requestId, toEmit)
+            is ToolExecutionResult.Status -> Unit // not an outcome
+        }
         _toolResults.emit(toEmit)
     }
 
-    // Dedup guard: prevents the same requestId from being executed concurrently
-    private val inFlightRequestIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    // Dedup guard: each requestId runs once, however many copies of the command arrive
+    private val requestGuard = ToolRequestGuard()
 
     private val _activeToolCount = MutableStateFlow(0)
     val activeToolCount: StateFlow<Int> = _activeToolCount.asStateFlow()
@@ -296,7 +301,7 @@ class ToolExecutor @Inject constructor(
      * Uses cancelChildren() instead of cancel() to keep the scope alive for future use.
      */
     fun cancelAllInFlight() {
-        val count = inFlightRequestIds.size
+        val count = requestGuard.runningCount
         Log.d(TAG, "Cancelling all in-flight tool executions (count: $count)")
         // Clear any parked unlock-wait first so screen-on/retry no-op and the flag resets
         // deterministically. The cancelled coroutine's invokeOnCancellation also restores the
@@ -308,8 +313,9 @@ class ToolExecutor @Inject constructor(
         pendingAccessibilityCont = null
         awaitingAccessibilityToolName = null
         _isAwaitingAccessibility.value = false
+        // Before the coroutines are cancelled, so none of them can release its id first.
+        requestGuard.cancelAll()
         supervisorJob.cancelChildren()
-        inFlightRequestIds.clear()
         _activeToolCount.value = 0
         Log.d(TAG, "Cancelled $count in-flight tool execution(s)")
     }
@@ -427,6 +433,8 @@ class ToolExecutor @Inject constructor(
         // ToolDeadline, so every wait inside the tool can bound itself by what is left.
         val deadline = ToolDeadline.fromRequest(toolRequest)
         scope.launch(deadline) {
+            // Set once this coroutine owns the request; a skipped copy must not release it.
+            var claimedRequestId: String? = null
             try {
                 Log.i(TAG, "🎯 TOOL EXECUTOR: Starting execution")
                 Log.i(TAG, "🎯 Full request: ${toolRequest.toString(2)}")
@@ -441,14 +449,20 @@ class ToolExecutor @Inject constructor(
                     JSONObject()
                 }
 
-                // Dedup guard: skip if this requestId is already in flight
-                if (!inFlightRequestIds.add(requestId)) {
-                    Log.w(TAG, "🚫 DEDUP: requestId $requestId already in flight, skipping duplicate execution of $toolName")
-                    return@launch
+                // Dedup guard: a second copy of a command (re-sent after a reconnect) never runs
+                when (val claim = requestGuard.claim(requestId, toolName)) {
+                    ToolRequestGuard.Claim.AlreadyRunning -> {
+                        Log.w(TAG, "🚫 DEDUP: requestId $requestId already in flight, skipping duplicate execution of $toolName")
+                        return@launch
+                    }
+                    is ToolRequestGuard.Claim.AlreadyFinished -> {
+                        Log.w(TAG, "♻️ REPLAY: requestId $requestId already finished, re-emitting saved result of $toolName")
+                        _toolResults.emit(claim.result)
+                        return@launch
+                    }
+                    ToolRequestGuard.Claim.Run -> claimedRequestId = requestId
                 }
-                _activeToolCount.value = inFlightRequestIds.size
-
-                try {
+                _activeToolCount.value = requestGuard.runningCount
 
                 Log.i(TAG, "🎯 Executing tool: $toolName with requestId: $requestId")
                 Log.i(TAG, "🎯 Tool params: ${params.toString(2)}")
@@ -747,11 +761,6 @@ class ToolExecutor @Inject constructor(
                         )
                     }
                 }
-
-                } finally {
-                    inFlightRequestIds.remove(requestId)
-                    _activeToolCount.value = inFlightRequestIds.size
-                }
             } catch (e: Exception) {
                 Log.e(TAG, "Error parsing tool request", e)
                 try {
@@ -765,9 +774,6 @@ class ToolExecutor @Inject constructor(
                     } else {
                         "unknown"
                     }
-                    inFlightRequestIds.remove(requestId)
-                    _activeToolCount.value = inFlightRequestIds.size
-
                     emitResult(
                         ToolExecutionResult.Error(
                             toolName = toolName,
@@ -777,6 +783,12 @@ class ToolExecutor @Inject constructor(
                     )
                 } catch (emitError: Exception) {
                     Log.e(TAG, "Error emitting tool error result", emitError)
+                }
+            } finally {
+                // After the result is remembered (emitResult), on the error path too
+                claimedRequestId?.let {
+                    requestGuard.release(it)
+                    _activeToolCount.value = requestGuard.runningCount
                 }
             }
         }
